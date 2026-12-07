@@ -766,7 +766,7 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-sm sm:text-base font-bold tracking-tight flex items-center gap-1.5">
-                台股多券商當沖與退佣帳本
+                台股多券商庫存損益帳本
                 {isAdmin && (
                   <span className="px-1.5 py-0.5 text-[10px] rounded bg-amber-100 text-amber-800 font-bold">
                     管理員
