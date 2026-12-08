@@ -1,4 +1,4 @@
-//  ## 核心演算法：多券商分艙、FIFO 成本與雙向當沖撮合
+// ## 核心演算法：多券商分艙、FIFO 成本與雙向當沖撮合
 import {
   DEFAULT_BROKERS,
   calculateRawFee,
@@ -14,7 +14,18 @@ export function processMultiBrokerPortfolio(transactions, brokers, marketPrices)
   });
   const fallbackBroker = brokers[0] || DEFAULT_BROKERS[0];
 
-  const sorted = [...transactions].sort((a, b) => new Date(a.tradeTime) - new Date(b.tradeTime));
+  // 依時間排序；若時間完全相同（如截圖批次匯入同分鐘），優先讓買單/先賣單排在平倉單前面
+  const priorityMap = {
+    SHORT_DAY_TRADE_SELL: 1,
+    BUY: 2,
+    DAY_TRADE_SELL: 3,
+    SELL: 4,
+  };
+  const sorted = [...transactions].sort((a, b) => {
+    const diff = new Date(a.tradeTime) - new Date(b.tradeTime);
+    if (diff !== 0) return diff;
+    return (priorityMap[a.tradeType] || 9) - (priorityMap[b.tradeType] || 9);
+  });
 
   const enrichedTxs = sorted.map((tx) => {
     const broker = brokerMap[tx.brokerId] || fallbackBroker;
@@ -225,10 +236,14 @@ export function processMultiBrokerPortfolio(transactions, brokers, marketPrices)
     let totalShares = 0;
     let totalRawCost = 0;
     let totalBuyRebate = 0;
+    let earliestBuyTime = '';
     const lastTx = txs[txs.length - 1];
 
     buyQueue.forEach((b) => {
       if (b.remainingShares > 0) {
+        if (!earliestBuyTime || b.tradeTime < earliestBuyTime) {
+          earliestBuyTime = b.tradeTime;
+        }
         const ratio = b.remainingShares / b.originalShares;
         const principal = Number(b.price) * b.remainingShares;
         const fee = Math.round(b.rawFee * ratio);
@@ -258,14 +273,20 @@ export function processMultiBrokerPortfolio(transactions, brokers, marketPrices)
         estMarketValue - (estSellFee - estSellRebate) - estSellTax - totalTrueCost;
 
       openPositions.push({
+        id: partKey,
         partitionKey: partKey,
         symbol: lastTx.symbol,
         name: lastTx.name,
         isEtf: lastTx.isEtf,
         broker: lastTx.broker,
+        buyDate: earliestBuyTime,
+        tradeTime: earliestBuyTime,
+        shares: totalShares,
         totalShares,
         avgBookPrice,
+        rawAvgCost: avgBookPrice,
         avgTruePrice,
+        trueAvgCost: avgTruePrice,
         totalRawCost,
         totalTrueCost,
         totalBuyRebate,
@@ -288,5 +309,10 @@ export function processMultiBrokerPortfolio(transactions, brokers, marketPrices)
 
   realizedTrades.sort((a, b) => new Date(b.closeTime) - new Date(a.closeTime));
 
-  return { enrichedTxs, openPositions, openShortPositions, realizedTrades };
+  return {
+    enrichedTxs: [...enrichedTxs].reverse(),
+    openPositions,
+    openShortPositions,
+    realizedTrades
+  };
 }

@@ -7,10 +7,11 @@ import {
   getDocs,
   setDoc,
   addDoc,
+  updateDoc,
   deleteDoc,
   onSnapshot,
   query,
-  orderBy,
+  orderBy
 } from 'firebase/firestore';
 import { auth, db, isFirebaseConfigured } from './config/firebase';
 import { DEFAULT_BROKERS, getLocalDateTimeString } from './utils/stockCalc';
@@ -22,11 +23,13 @@ import RealizedTab from './components/RealizedTab';
 import RebateTab from './components/RebateTab';
 import SettingsTab from './components/SettingsTab';
 import ChangelogTab, { VersionWelcomeModal } from './components/ChangelogTab';
+import HistoryTab from './components/HistoryTab';
 import {
   TrendingUp,
   Briefcase,
   CheckCircle,
   Coins,
+  FileText,
   Settings,
   Megaphone,
   LogOut,
@@ -330,6 +333,19 @@ export default function App() {
     showToast('交易紀錄已新增');
   };
 
+  // 單筆交易編輯更新處理
+  const handleUpdateTransaction = async (txId, updatedFields) => {
+    if (!user?.uid || !txId) return;
+    try {
+      const txRef = doc(db, 'artifacts', APP_ID, 'users', user.uid, 'transactions', txId);
+      await updateDoc(txRef, updatedFields);
+      showToast('已更新交易明細並重新計算損益與庫存');
+    } catch (err) {
+      console.error('更新交易失敗:', err);
+      showToast('更新交易失敗：' + err.message, 'error');
+    }
+  };
+
   const handleConfirmDelete = async () => {
     if (!deleteTarget || !user) return;
     const targetId = deleteTarget.id;
@@ -499,6 +515,7 @@ export default function App() {
     { id: 'inventory', label: '目前庫存', mobileLabel: '庫存', icon: Briefcase },
     { id: 'realized', label: '已實現損益', mobileLabel: '損益', icon: CheckCircle },
     { id: 'rebate', label: '退佣對帳', mobileLabel: '退佣', icon: Coins },
+    { id: 'history', label: '交易明細', mobileLabel: '明細', icon: FileText },
     { id: 'settings', label: '券商與安全', mobileLabel: '設定', icon: Settings },
     { id: 'changelog', label: `版本公告 (${currentVersionLabel})`, mobileLabel: currentVersionLabel, icon: Megaphone },
   ];
@@ -640,6 +657,7 @@ export default function App() {
             onRequestDelete={(tx) => setDeleteTarget(tx)}
             prefillTrade={prefillTrade}
             onClearPrefill={() => setPrefillTrade(null)}
+            onGoToHistory={() => setActiveTab('history')}
           />
         )}
 
@@ -655,17 +673,9 @@ export default function App() {
 
         {activeTab === 'realized' && (
           <RealizedTab
-            filteredRealized={filteredRealized}
+            realizedTrades={realizedTrades}
             pnlMode={pnlMode}
-            summaryStats={summaryStats}
             brokers={brokers}
-            availableMonths={availableMonths}
-            filterBroker={filterBroker}
-            setFilterBroker={setFilterBroker}
-            filterMonth={filterMonth}
-            setFilterMonth={setFilterMonth}
-            filterType={filterType}
-            setFilterType={setFilterType}
           />
         )}
 
@@ -675,6 +685,27 @@ export default function App() {
             pendingRebate={pendingRebate}
             onTogglePaidStatus={handleTogglePaidStatus}
             onGoToSettings={() => setActiveTab('settings')}
+          />
+        )}
+        
+        {activeTab === 'history' && (
+          <HistoryTab
+            enrichedTxs={enrichedTxs}
+            brokers={brokers}
+            onUpdateTransaction={handleUpdateTransaction}
+            onRequestDelete={(tx) => setDeleteTarget(tx)}
+            onQuickDayTradeOffset={(tx) => {
+              setPrefillTrade({
+                brokerId: tx.brokerId,
+                symbol: tx.symbol,
+                name: tx.name,
+                isEtf: !!tx.isEtf,
+                shares: String(tx.shares),
+                buyPrice: String(tx.price),
+                tradeType: 'DAY_TRADE_SELL',
+              });
+              setActiveTab('trade');
+            }}
           />
         )}
 

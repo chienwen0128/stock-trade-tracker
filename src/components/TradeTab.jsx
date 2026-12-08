@@ -40,6 +40,7 @@ export default function TradeTab({
   onRequestDelete,
   prefillTrade,
   onClearPrefill,
+  onGoToHistory
 }) {
   const preferredBrokerId =
     brokers.find((b) => b.isDefault)?.id || brokers[0]?.id || '';
@@ -192,11 +193,20 @@ export default function TradeTab({
     );
   };
 
+  // 自動依時間與買賣順序排序並遞增秒數
   const handleBatchImportOcr = () => {
     if (ocrResults.length === 0) return;
     const targetBroker = ocrBrokerId || preferredBrokerId;
 
-    ocrResults.forEach((row) => {
+    const sortedRows = [...ocrResults].sort((a, b) => {
+      if (a.tradeTime !== b.tradeTime) {
+        return a.tradeTime.localeCompare(b.tradeTime);
+      }
+      const order = { SHORT_DAY_TRADE_SELL: 1, BUY: 2, DAY_TRADE_SELL: 3, SELL: 4 };
+      return (order[a.tradeType] || 9) - (order[b.tradeType] || 9);
+    });
+
+    sortedRows.forEach((row, index) => {
       if (!row.symbol || !row.price || !row.shares) return;
       onAddTransaction({
         brokerId: targetBroker,
@@ -206,7 +216,7 @@ export default function TradeTab({
         price: Number(row.price),
         shares: Number(row.shares),
         isEtf: !!row.isEtf,
-        tradeTime: row.tradeTime,
+        tradeTime: addSecondsToIso(row.tradeTime, index),
         note: ocrMode === 'INVENTORY' ? '截圖期初庫存建倉' : '截圖智慧匯入',
       });
     });
@@ -1068,8 +1078,17 @@ export default function TradeTab({
       {/* 歷史交易明細列表 */}
       <div className="space-y-3">
         <h3 className="text-sm font-bold text-slate-700 dark:text-slate-300">
-          近期交易明細（共 {enrichedTxs.length} 筆）
+          近期交易明細（顯示最新 {Math.min(5, enrichedTxs.length)} 筆 / 總計 {enrichedTxs.length} 筆）
         </h3>
+        {enrichedTxs.length > 0 && onGoToHistory && (
+          <button
+            type="button"
+            onClick={onGoToHistory}
+            className="text-xs font-bold text-red-600 hover:text-red-700 underline"
+          >
+            前往完整「交易明細」分頁查詢與篩選 →
+          </button>
+        )}
 
         {enrichedTxs.length === 0 ? (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center">
@@ -1080,7 +1099,7 @@ export default function TradeTab({
           </div>
         ) : (
           <div className="space-y-2.5">
-            {enrichedTxs.map((tx) => {
+            {enrichedTxs.slice(0, 5).map((tx) => {
               const badgeColor = BROKER_BADGE_COLORS[tx.broker?.color] || BROKER_BADGE_COLORS.red;
               return (
                 <div
