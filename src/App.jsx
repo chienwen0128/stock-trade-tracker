@@ -735,7 +735,7 @@ export default function App() {
         )}
       </main>
 
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 grid grid-cols-6">
+      <nav className="md:hidden fixed bottom-0 inset-x-0 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 flex items-center overflow-x-auto no-scrollbar">
         {tabs.map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
@@ -744,11 +744,11 @@ export default function App() {
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`py-2.5 flex flex-col items-center justify-center gap-1 text-[10px] font-bold ${
+              className={`flex-1 min-w-[56px] shrink-0 py-2.5 px-1 flex flex-col items-center justify-center gap-1 text-[10px] font-bold whitespace-nowrap ${
                 active ? 'text-red-600 dark:text-red-400' : 'text-slate-400'
               }`}
             >
-              <Icon className="w-4 h-4" />
+              <Icon className="w-4 h-4 shrink-0" />
               <span>{tab.mobileLabel}</span>
             </button>
           );

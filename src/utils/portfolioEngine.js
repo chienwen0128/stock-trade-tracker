@@ -1,4 +1,4 @@
-// ## 核心演算法：多券商分艙、FIFO 成本與雙向當沖撮合
+// ## 核心演算法：多券商分艙、同日優先對沖與 FIFO 庫存成本引擎
 import {
   DEFAULT_BROKERS,
   calculateRawFee,
@@ -14,17 +14,12 @@ export function processMultiBrokerPortfolio(transactions, brokers, marketPrices)
   });
   const fallbackBroker = brokers[0] || DEFAULT_BROKERS[0];
 
-  // 依時間排序；若時間完全相同（如截圖批次匯入同分鐘），優先讓買單/先賣單排在平倉單前面
-  const priorityMap = {
-    SHORT_DAY_TRADE_SELL: 1,
-    BUY: 2,
-    DAY_TRADE_SELL: 3,
-    SELL: 4,
-  };
+  // 1. 依時間正序排列
   const sorted = [...transactions].sort((a, b) => {
-    const diff = new Date(a.tradeTime) - new Date(b.tradeTime);
-    if (diff !== 0) return diff;
-    return (priorityMap[a.tradeType] || 9) - (priorityMap[b.tradeType] || 9);
+    const tA = new Date(a.tradeTime).getTime();
+    const tB = new Date(b.tradeTime).getTime();
+    if (!isNaN(tA) && !isNaN(tB) && tA !== tB) return tA - tB;
+    return String(a.tradeTime || '').localeCompare(String(b.tradeTime || ''));
   });
 
   const enrichedTxs = sorted.map((tx) => {
@@ -33,8 +28,8 @@ export function processMultiBrokerPortfolio(transactions, brokers, marketPrices)
     const rawFee = calculateRawFee(tx.price, tx.shares, broker);
     const tax = calculateTax(tx.tradeType, tx.price, tx.shares, tx.isEtf);
     const rebate = calculateRebate(rawFee, broker.discountRate);
-    const dateStr = tx.tradeTime.slice(0, 10);
-    const monthStr = tx.tradeTime.slice(0, 7);
+    const dateStr = (tx.tradeTime || '').slice(0, 10);
+    const monthStr = (tx.tradeTime || '').slice(0, 7);
     const payoutBatchKey =
       broker.rebateType === 'daily'
         ? `${broker.id}_DAILY_${monthStr}`
@@ -71,154 +66,132 @@ export function processMultiBrokerPortfolio(transactions, brokers, marketPrices)
 
   Object.keys(partitionGroups).forEach((partKey) => {
     const txs = partitionGroups[partKey];
+
+    // 為每筆交易建立可配對剩餘股數池
+    const pool = txs.map((tx) => ({
+      ...tx,
+      remShares: Number(tx.shares),
+      origShares: Number(tx.shares),
+    }));
+
+    // 依交易日期分組，優先執行「同一天反向對沖」（包含：先買後賣當沖 & 持有舊庫存時先賣後買當沖）
+    const byDate = {};
+    pool.forEach((item) => {
+      if (!byDate[item.dateStr]) byDate[item.dateStr] = [];
+      byDate[item.dateStr].push(item);
+    });
+
+    Object.keys(byDate).sort().forEach((dateStr) => {
+      const dayItems = byDate[dateStr];
+      const dayBuys = dayItems.filter((x) => x.tradeType === 'BUY');
+      const daySells = dayItems.filter((x) => x.tradeType !== 'BUY');
+
+      // 只要同一天同時有買與賣，優先在當日內部互相對沖，不洗掉跨日舊庫存！
+      daySells.forEach((s) => {
+        if (s.remShares <= 0) return;
+
+        for (let i = 0; i < dayBuys.length && s.remShares > 0; i++) {
+          const b = dayBuys[i];
+          if (b.remShares <= 0) continue;
+
+          const matched = Math.min(s.remShares, b.remShares);
+          const buyRatio = matched / b.origShares;
+          const sellRatio = matched / s.origShares;
+
+          const buyAmount = Number(b.price) * matched;
+          const sellAmount = Number(s.price) * matched;
+          const buyFee = Math.round(b.rawFee * buyRatio);
+          const sellFee = Math.round(s.rawFee * sellRatio);
+
+          // 同一天對沖一律適用當沖證交稅率 (股票 0.15% / ETF 0.1%)
+          const sellTax = calculateTax('DAY_TRADE_SELL', Number(s.price), matched, !!s.isEtf);
+          const buyRebate = Math.round(b.rebate * buyRatio);
+          const sellRebate = Math.round(s.rebate * sellRatio);
+
+          const bookPnL = sellAmount - sellFee - sellTax - (buyAmount + buyFee);
+          const totalRebate = buyRebate + sellRebate;
+          const truePnL = bookPnL + totalRebate;
+
+          // 判斷當日是「先買後賣」還是「先賣後買」
+          const isShortFirst =
+            s.tradeType === 'SHORT_DAY_TRADE_SELL' ||
+            new Date(s.tradeTime) < new Date(b.tradeTime);
+
+          realizedTrades.push({
+            id: `dt_${dateStr}_${b.id}_${s.id}_${matched}`,
+            symbol: s.symbol,
+            name: s.name,
+            broker: s.broker,
+            directionLabel: isShortFirst ? '先賣後買當沖' : '先買後賣當沖',
+            isDayTrade: true,
+            openTime: isShortFirst ? s.tradeTime : b.tradeTime,
+            closeTime: isShortFirst ? b.tradeTime : s.tradeTime,
+            closeMonth: s.monthStr,
+            shares: matched,
+            buyPrice: Number(b.price),
+            sellPrice: Number(s.price),
+            totalRawFee: buyFee + sellFee,
+            sellTax,
+            totalRebate,
+            bookPnL,
+            truePnL
+          });
+
+          b.remShares -= matched;
+          s.remShares -= matched;
+        }
+      });
+    });
+
+    // 第二階段：處理跨日波段庫存與未平倉部位（FIFO 先進先出）
     const buyQueue = [];
     const shortSellQueue = [];
 
-    txs.forEach((tx) => {
-      const txShares = Number(tx.shares);
-      const txPrice = Number(tx.price);
+    pool.forEach((tx) => {
+      if (tx.remShares <= 0) return;
 
       if (tx.tradeType === 'BUY') {
-        let sharesToBuy = txShares;
-
-        for (let i = 0; i < shortSellQueue.length && sharesToBuy > 0; i++) {
-          const s = shortSellQueue[i];
-          if (s.remainingShares > 0 && s.dateStr === tx.dateStr) {
-            const matched = Math.min(s.remainingShares, sharesToBuy);
-            const sellRatio = matched / Number(s.shares);
-            const buyRatio = matched / txShares;
-
-            const sellAmount = Number(s.price) * matched;
-            const buyAmount = txPrice * matched;
-            const sellFee = Math.round(s.rawFee * sellRatio);
-            const sellTax = Math.round(s.tax * sellRatio);
-            const buyFee = Math.round(tx.rawFee * buyRatio);
-            const sellRebate = Math.round(s.rebate * sellRatio);
-            const buyRebate = Math.round(tx.rebate * buyRatio);
-
-            const bookPnL = sellAmount - sellFee - sellTax - (buyAmount + buyFee);
-            const totalRebate = sellRebate + buyRebate;
-            const truePnL = bookPnL + totalRebate;
-
-            realizedTrades.push({
-              id: `short_${s.id}_${tx.id}_${matched}`,
-              symbol: tx.symbol,
-              name: tx.name,
-              broker: tx.broker,
-              directionLabel: '先賣後買當沖',
-              isDayTrade: true,
-              openTime: s.tradeTime,
-              closeTime: tx.tradeTime,
-              closeMonth: tx.monthStr,
-              shares: matched,
-              buyPrice: txPrice,
-              sellPrice: Number(s.price),
-              totalRawFee: sellFee + buyFee,
-              sellTax,
-              totalRebate,
-              bookPnL,
-              truePnL
-            });
-
-            s.remainingShares -= matched;
-            sharesToBuy -= matched;
-          }
-        }
-
-        if (sharesToBuy > 0) {
-          buyQueue.push({
-            ...tx,
-            remainingShares: sharesToBuy,
-            originalShares: txShares
-          });
-        }
-      } else if (tx.tradeType === 'SHORT_DAY_TRADE_SELL') {
-        shortSellQueue.push({
+        buyQueue.push({
           ...tx,
-          remainingShares: txShares
+          remainingShares: tx.remShares,
+          originalShares: tx.origShares
         });
-      } else if (tx.tradeType === 'SELL' || tx.tradeType === 'DAY_TRADE_SELL') {
-        let sharesToSell = txShares;
-
-        if (tx.tradeType === 'DAY_TRADE_SELL') {
-          for (let i = 0; i < buyQueue.length && sharesToSell > 0; i++) {
-            const b = buyQueue[i];
-            if (b.remainingShares > 0 && b.dateStr === tx.dateStr) {
-              const matched = Math.min(b.remainingShares, sharesToSell);
-              const buyRatio = matched / b.originalShares;
-              const sellRatio = matched / txShares;
-
-              const buyAmount = Number(b.price) * matched;
-              const sellAmount = txPrice * matched;
-              const buyFee = Math.round(b.rawFee * buyRatio);
-              const sellFee = Math.round(tx.rawFee * sellRatio);
-              const sellTax = Math.round(tx.tax * sellRatio);
-              const buyRebate = Math.round(b.rebate * buyRatio);
-              const sellRebate = Math.round(tx.rebate * sellRatio);
-
-              const bookPnL = sellAmount - sellFee - sellTax - (buyAmount + buyFee);
-              const totalRebate = buyRebate + sellRebate;
-              const truePnL = bookPnL + totalRebate;
-
-              realizedTrades.push({
-                id: `longdt_${b.id}_${tx.id}_${matched}`,
-                symbol: tx.symbol,
-                name: tx.name,
-                broker: tx.broker,
-                directionLabel: '先買後賣當沖',
-                isDayTrade: true,
-                openTime: b.tradeTime,
-                closeTime: tx.tradeTime,
-                closeMonth: tx.monthStr,
-                shares: matched,
-                buyPrice: Number(b.price),
-                sellPrice: txPrice,
-                totalRawFee: buyFee + sellFee,
-                sellTax,
-                totalRebate,
-                bookPnL,
-                truePnL
-              });
-
-              b.remainingShares -= matched;
-              sharesToSell -= matched;
-            }
-          }
-        }
+      } else {
+        // 跨日波段賣出：依 FIFO 扣減先前買進的舊庫存
+        let sharesToSell = tx.remShares;
 
         for (let i = 0; i < buyQueue.length && sharesToSell > 0; i++) {
           const b = buyQueue[i];
           if (b.remainingShares > 0) {
             const matched = Math.min(b.remainingShares, sharesToSell);
             const buyRatio = matched / b.originalShares;
-            const sellRatio = matched / txShares;
+            const sellRatio = matched / tx.origShares;
 
             const buyAmount = Number(b.price) * matched;
-            const sellAmount = txPrice * matched;
+            const sellAmount = Number(tx.price) * matched;
             const buyFee = Math.round(b.rawFee * buyRatio);
             const sellFee = Math.round(tx.rawFee * sellRatio);
             const sellTax = Math.round(tx.tax * sellRatio);
             const buyRebate = Math.round(b.rebate * buyRatio);
             const sellRebate = Math.round(tx.rebate * sellRatio);
 
-            const isSameDayDt = tx.tradeType === 'DAY_TRADE_SELL';
             const bookPnL = sellAmount - sellFee - sellTax - (buyAmount + buyFee);
             const totalRebate = buyRebate + sellRebate;
             const truePnL = bookPnL + totalRebate;
 
             realizedTrades.push({
-              id: `fifo_${b.id}_${tx.id}_${matched}`,
+              id: `swing_${b.id}_${tx.id}_${matched}`,
               symbol: tx.symbol,
               name: tx.name,
               broker: tx.broker,
-              directionLabel: isSameDayDt ? '先買後賣當沖' : '波段賣出',
-              isDayTrade: isSameDayDt,
+              directionLabel: '波段賣出',
+              isDayTrade: false,
               openTime: b.tradeTime,
               closeTime: tx.tradeTime,
               closeMonth: tx.monthStr,
               shares: matched,
               buyPrice: Number(b.price),
-              sellPrice: txPrice,
+              sellPrice: Number(tx.price),
               totalRawFee: buyFee + sellFee,
               sellTax,
               totalRebate,
@@ -230,9 +203,18 @@ export function processMultiBrokerPortfolio(transactions, brokers, marketPrices)
             sharesToSell -= matched;
           }
         }
+
+        // 若連舊庫存都不夠扣，則列為未回補空單
+        if (sharesToSell > 0) {
+          shortSellQueue.push({
+            ...tx,
+            remainingShares: sharesToSell
+          });
+        }
       }
     });
 
+    // 彙整最終剩餘波段庫存
     let totalShares = 0;
     let totalRawCost = 0;
     let totalBuyRebate = 0;
