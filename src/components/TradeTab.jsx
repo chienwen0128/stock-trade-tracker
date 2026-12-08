@@ -1,6 +1,5 @@
 // ## 頁籤 1：下單表單、即時試算與交易明細
-// ## 頁籤 1：下單表單、即時試算與交易明細
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   PlusCircle,
   Trash2,
@@ -15,6 +14,7 @@ import {
   Sparkles,
   Upload,
   X,
+  RefreshCw,
 } from 'lucide-react';
 import {
   BROKER_BADGE_COLORS,
@@ -25,7 +25,12 @@ import {
   getLocalDateTimeString,
   getPnLColorClass,
 } from '../utils/stockCalc';
-import { loadAllTwStocks, searchTwStocks } from '../utils/twStockApi';
+import {
+  loadAllTwStocks,
+  searchTwStocks,
+  calcTwLimitPrices,
+  fetchTwStockRefPrice,
+} from '../utils/twStockApi';
 import { parseStockScreenshotWithGemini } from '../utils/aiVisionImporter';
 
 export default function TradeTab({
@@ -36,11 +41,12 @@ export default function TradeTab({
   prefillTrade,
   onClearPrefill,
 }) {
-  const defaultBrokerId = brokers[0]?.id || '';
+  const preferredBrokerId =
+    brokers.find((b) => b.isDefault)?.id || brokers[0]?.id || '';
 
   const [form, setForm] = useState({
     tradeTime: getLocalDateTimeString(),
-    brokerId: defaultBrokerId,
+    brokerId: preferredBrokerId,
     symbol: '',
     name: '',
     tradeType: 'BUY',
@@ -60,10 +66,15 @@ export default function TradeTab({
   const [submitting, setSubmitting] = useState(false);
   const dropdownRef = useRef(null);
 
-  // 📸 AI 影像辨識狀態（透過後端 /api/ocr 安全呼叫，前端無需輸入 API Key）
+  // 📊 平盤（昨收）、最新市價與漲跌停參考價狀態
+  const [refPriceInput, setRefPriceInput] = useState('');
+  const [lastPrice, setLastPrice] = useState(null);
+  const [fetchingRef, setFetchingRef] = useState(false);
+
+  // 📸 AI 影像辨識狀態
   const [showOcrPanel, setShowOcrPanel] = useState(false);
-  const [ocrMode, setOcrMode] = useState('TRADES'); // 'TRADES' | 'INVENTORY'
-  const [ocrBrokerId, setOcrBrokerId] = useState(defaultBrokerId);
+  const [ocrMode, setOcrMode] = useState('TRADES');
+  const [ocrBrokerId, setOcrBrokerId] = useState(preferredBrokerId);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrResults, setOcrResults] = useState([]);
   const fileInputRef = useRef(null);
@@ -71,18 +82,50 @@ export default function TradeTab({
   const isDayTradeMode =
     form.tradeType === 'DAY_TRADE_SELL' || form.tradeType === 'SHORT_DAY_TRADE_SELL';
 
+  const prevPreferredRef = useRef(preferredBrokerId);
+
+  useEffect(() => {
+    if (!brokers.length) return;
+    const existsInList = brokers.some((b) => b.id === form.brokerId);
+
+    // 若尚未選取券商、原券商已被刪除，或用戶剛在設定頁更換了「預設券商」，則自動切換過去
+    if (!form.brokerId || !existsInList || prevPreferredRef.current !== preferredBrokerId) {
+      setForm((prev) => ({ ...prev, brokerId: preferredBrokerId }));
+      setOcrBrokerId(preferredBrokerId);
+      prevPreferredRef.current = preferredBrokerId;
+    }
+  }, [brokers, form.brokerId, preferredBrokerId]);
+
+  // 即時換算該檔股票的 跌停 / 平盤 / 漲停 價格
+  const limitPrices = useMemo(() => {
+    return calcTwLimitPrices(refPriceInput, form.isEtf);
+  }, [refPriceInput, form.isEtf]);
+
   useEffect(() => {
     loadAllTwStocks().then((list) => setMasterStocks(list));
   }, []);
 
-  useEffect(() => {
-    if (!form.brokerId && brokers.length > 0) {
-      setForm((prev) => ({ ...prev, brokerId: brokers[0].id }));
+  // 選取股票代號時只抓平盤（昨收）與最新市價供按鈕參考，不自動填入價格欄位
+  const loadRefPriceForSymbol = async (symbol) => {
+    if (!symbol) {
+      setRefPriceInput('');
+      setLastPrice(null);
+      return;
     }
-    if (!ocrBrokerId && brokers.length > 0) {
-      setOcrBrokerId(brokers[0].id);
+    setFetchingRef(true);
+    try {
+      const quote = await fetchTwStockRefPrice(symbol);
+      if (quote?.refPrice) {
+        setRefPriceInput(String(quote.refPrice));
+        setLastPrice(quote.lastPrice || quote.refPrice);
+      } else {
+        setRefPriceInput('');
+        setLastPrice(null);
+      }
+    } finally {
+      setFetchingRef(false);
     }
-  }, [brokers, form.brokerId, ocrBrokerId]);
+  };
 
   useEffect(() => {
     if (prefillTrade) {
@@ -96,6 +139,9 @@ export default function TradeTab({
         tradeTime: getLocalDateTimeString(),
       }));
       setSearchKeyword(`${prefillTrade.symbol} ${prefillTrade.name || ''}`.trim());
+      if (prefillTrade.symbol) {
+        loadRefPriceForSymbol(prefillTrade.symbol);
+      }
       if (onClearPrefill) onClearPrefill();
     }
   }, [prefillTrade, onClearPrefill]);
@@ -110,7 +156,6 @@ export default function TradeTab({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // 處理截圖上傳或貼上
   const handleProcessImageFile = async (file) => {
     if (!file) return;
     setOcrLoading(true);
@@ -129,7 +174,6 @@ export default function TradeTab({
     }
   };
 
-  // 支援直接在展開面板時按 Ctrl+V 貼上電腦截圖
   const handlePasteImage = (e) => {
     const items = e.clipboardData?.items;
     if (!items) return;
@@ -142,17 +186,15 @@ export default function TradeTab({
     }
   };
 
-  // 編輯辨識出來的單列欄位
   const updateOcrRow = (tempId, field, value) => {
     setOcrResults((prev) =>
       prev.map((row) => (row.tempId === tempId ? { ...row, [field]: value } : row))
     );
   };
 
-  // 批次匯入所有辨識結果
   const handleBatchImportOcr = () => {
     if (ocrResults.length === 0) return;
-    const targetBroker = ocrBrokerId || brokers[0]?.id;
+    const targetBroker = ocrBrokerId || preferredBrokerId;
 
     ocrResults.forEach((row) => {
       if (!row.symbol || !row.price || !row.shares) return;
@@ -185,6 +227,8 @@ export default function TradeTab({
         isEtf: false,
         linkedBuyTxId: null,
       }));
+      setRefPriceInput('');
+      setLastPrice(null);
       setSuggestions([]);
       setShowDropdown(false);
       return;
@@ -204,6 +248,7 @@ export default function TradeTab({
         name: exact.name,
         isEtf: exact.isEtf,
       }));
+      loadRefPriceForSymbol(exact.code);
     } else if (/^[0-9A-Za-z]+$/.test(trimmed)) {
       setForm((prev) => ({
         ...prev,
@@ -221,10 +266,73 @@ export default function TradeTab({
       symbol: stock.code,
       name: stock.name,
       isEtf: stock.isEtf,
+      price: '',
+      buyPrice: prev.linkedBuyTxId ? prev.buyPrice : '',
+      sellPrice: '',
       linkedBuyTxId: null,
     }));
     setSearchKeyword(`${stock.code} ${stock.name}`);
     setShowDropdown(false);
+    loadRefPriceForSymbol(stock.code);
+  };
+
+  // 🎯 常駐快捷按鈕元件：市價 / 跌停 / 平盤 / 漲停
+  const renderLimitQuickButtons = (targetField, disabled = false) => {
+    if (disabled) return null;
+    const hasQuote = !!limitPrices;
+
+    return (
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 mt-1.5">
+        <button
+          type="button"
+          disabled={!lastPrice && !hasQuote}
+          onClick={() => {
+            const val = lastPrice || limitPrices?.flat;
+            if (val) setForm((prev) => ({ ...prev, [targetField]: String(val) }));
+          }}
+          className="py-1 px-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 disabled:opacity-45 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-[11px] font-mono font-extrabold transition-colors"
+          title="一鍵帶入目前最新成交市價"
+        >
+          市價 {lastPrice || limitPrices?.flat || '--'}
+        </button>
+
+        <button
+          type="button"
+          disabled={!hasQuote}
+          onClick={() =>
+            hasQuote && setForm((prev) => ({ ...prev, [targetField]: String(limitPrices.limitDown) }))
+          }
+          className="py-1 px-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 disabled:opacity-45 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-[11px] font-mono font-bold transition-colors"
+          title="一鍵帶入今日跌停價 (-10%)"
+        >
+          跌停 {hasQuote ? limitPrices.limitDown : '--'}
+        </button>
+
+        <button
+          type="button"
+          disabled={!hasQuote}
+          onClick={() =>
+            hasQuote && setForm((prev) => ({ ...prev, [targetField]: String(limitPrices.flat) }))
+          }
+          className="py-1 px-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-45 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-mono font-bold transition-colors"
+          title="一鍵帶入今日平盤價 (昨收)"
+        >
+          平盤 {hasQuote ? limitPrices.flat : '--'}
+        </button>
+
+        <button
+          type="button"
+          disabled={!hasQuote}
+          onClick={() =>
+            hasQuote && setForm((prev) => ({ ...prev, [targetField]: String(limitPrices.limitUp) }))
+          }
+          className="py-1 px-1.5 rounded-lg bg-red-50 hover:bg-red-100 disabled:opacity-45 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-300 text-[11px] font-mono font-bold transition-colors"
+          title="一鍵帶入今日漲停價 (+10%)"
+        >
+          漲停 {hasQuote ? limitPrices.limitUp : '--'}
+        </button>
+      </div>
+    );
   };
 
   const selectedBroker = brokers.find((b) => b.id === form.brokerId) || brokers[0];
@@ -296,6 +404,7 @@ export default function TradeTab({
 
     setForm((prev) => ({
       ...prev,
+      brokerId: preferredBrokerId || prev.brokerId,
       symbol: '',
       name: '',
       price: '',
@@ -306,6 +415,8 @@ export default function TradeTab({
       linkedBuyTxId: null,
     }));
     setSearchKeyword('');
+    setRefPriceInput('');
+    setLastPrice(null);
     setShowDropdown(false);
 
     if (isDayTradeMode) {
@@ -392,7 +503,6 @@ export default function TradeTab({
             </button>
           </div>
 
-          {/* Step 1: 截圖類型 + 匯入券商（完全免填 API Key） */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
@@ -419,14 +529,13 @@ export default function TradeTab({
               >
                 {brokers.map((b) => (
                   <option key={b.id} value={b.id}>
-                    {b.name} ({b.discountRate}折)
+                    {b.name} ({b.discountRate}折){b.isDefault ? ' ★預設' : ''}
                   </option>
                 ))}
               </select>
             </div>
           </div>
 
-          {/* Step 2: 上傳或 Ctrl+V 貼上截圖（含個資裁切隱私提示） */}
           <div className="space-y-3">
             <div className="bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 rounded-xl px-3.5 py-2.5 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
               <span className="shrink-0 mt-0.5">🔒</span>
@@ -467,7 +576,6 @@ export default function TradeTab({
             </div>
           </div>
 
-          {/* Step 3: 辨識結果核對與微調表格 */}
           {ocrResults.length > 0 && (
             <div className="space-y-3 bg-white dark:bg-slate-900 rounded-xl p-4 border border-slate-200 dark:border-slate-800">
               <div className="flex items-center justify-between">
@@ -681,6 +789,7 @@ export default function TradeTab({
             >
               {brokers.map((b) => (
                 <option key={b.id} value={b.id}>
+                  {b.isDefault ? '★ ' : ''}
                   {b.name}（{b.discountRate}折 / {b.rebateType === 'daily' ? '日退' : `次月${b.payoutDay}日退`}）
                 </option>
               ))}
@@ -688,6 +797,7 @@ export default function TradeTab({
           </div>
         </div>
 
+        {/* 股票搜尋 + 鎖定標的與今日平盤基準價 */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="relative" ref={dropdownRef}>
             <label className="block text-xs text-slate-500 mb-1.5 flex items-center gap-1">
@@ -729,31 +839,58 @@ export default function TradeTab({
 
           <div>
             <label className="block text-xs text-slate-500 mb-1.5 flex items-center gap-1">
-              <Tag className="w-3.5 h-3.5" /> 已鎖定標的與稅率類別
+              <Tag className="w-3.5 h-3.5" /> 已鎖定標的與今日平盤基準價
             </label>
-            <div className="flex items-center justify-between bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 min-h-[42px]">
+            <div className="flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 min-h-[42px]">
               {form.symbol ? (
-                <div className="flex items-center gap-2">
-                  <span className="font-mono font-bold">{form.symbol}</span>
-                  <span className="text-sm font-medium">{form.name}</span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="font-mono font-bold text-xs">{form.symbol}</span>
+                  <span className="text-xs font-medium truncate">{form.name}</span>
                 </div>
               ) : (
-                <span className="text-xs text-slate-400">請於左側輸入代號或股名...</span>
+                <span className="text-xs text-slate-400">請先選取股票...</span>
               )}
 
-              <label className="flex items-center gap-1.5 text-xs font-medium cursor-pointer shrink-0">
-                <input
-                  type="checkbox"
-                  checked={form.isEtf}
-                  onChange={(e) => setForm((prev) => ({ ...prev, isEtf: e.target.checked }))}
-                  className="rounded text-red-600"
-                />
-                <span>ETF (0.1%稅)</span>
-              </label>
+              <div className="flex items-center gap-2 shrink-0">
+                {form.symbol && (
+                  <div className="flex items-center gap-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-0.5">
+                    <span className="text-[10px] text-slate-400">平盤:</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      placeholder={fetchingRef ? '載入中' : '昨收價'}
+                      value={refPriceInput}
+                      onChange={(e) => setRefPriceInput(e.target.value)}
+                      className="w-16 text-xs font-mono font-bold bg-transparent focus:outline-none text-right"
+                      title="修改平盤價可即時重新換算漲停與跌停價"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => loadRefPriceForSymbol(form.symbol)}
+                      disabled={fetchingRef}
+                      className="text-slate-400 hover:text-red-600"
+                      title="重新抓取最新平盤價"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${fetchingRef ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+                )}
+
+                <label className="flex items-center gap-1 text-[11px] font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.isEtf}
+                    onChange={(e) => setForm((prev) => ({ ...prev, isEtf: e.target.checked }))}
+                    className="rounded text-red-600"
+                  />
+                  <span>ETF</span>
+                </label>
+              </div>
             </div>
           </div>
         </div>
 
+        {/* 價格與股數輸入區（一般單 vs 當沖雙價格，皆支援一鍵市價/跌停/平盤/漲停） */}
         {isDayTradeMode ? (
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
@@ -775,6 +912,7 @@ export default function TradeTab({
                 }`}
                 required
               />
+              {renderLimitQuickButtons('buyPrice', !!form.linkedBuyTxId)}
             </div>
             <div>
               <label className="block text-xs text-emerald-600 dark:text-emerald-400 font-bold mb-1.5">
@@ -790,6 +928,7 @@ export default function TradeTab({
                 className="w-full bg-emerald-50/40 dark:bg-slate-800 border border-emerald-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-sm font-mono"
                 required
               />
+              {renderLimitQuickButtons('sellPrice', false)}
             </div>
             <div>
               <label className="block text-xs text-slate-500 mb-1.5">成交股數 (1張=1000股)</label>
@@ -803,10 +942,22 @@ export default function TradeTab({
                 className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-sm font-mono"
                 required
               />
+              <div className="flex items-center gap-1.5 mt-1.5">
+                {[1000, 2000, 5000].map((qty) => (
+                  <button
+                    key={qty}
+                    type="button"
+                    onClick={() => setForm((prev) => ({ ...prev, shares: String(qty) }))}
+                    className="flex-1 py-1 px-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[11px] font-mono font-bold"
+                  >
+                    {qty / 1000}張
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs text-slate-500 mb-1.5">成交單價 (元) *</label>
               <input
@@ -819,6 +970,7 @@ export default function TradeTab({
                 className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-sm font-mono"
                 required
               />
+              {renderLimitQuickButtons('price', false)}
             </div>
             <div>
               <label className="block text-xs text-slate-500 mb-1.5">成交股數 (1張=1000股)</label>
@@ -832,6 +984,18 @@ export default function TradeTab({
                 className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-sm font-mono"
                 required
               />
+              <div className="flex items-center gap-1.5 mt-1.5">
+                {[1000, 2000, 5000].map((qty) => (
+                  <button
+                    key={qty}
+                    type="button"
+                    onClick={() => setForm((prev) => ({ ...prev, shares: String(qty) }))}
+                    className="flex-1 py-1 px-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[11px] font-mono font-bold"
+                  >
+                    {qty / 1000}張
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         )}
@@ -958,6 +1122,7 @@ export default function TradeTab({
                             tradeType: 'DAY_TRADE_SELL',
                           }));
                           setSearchKeyword(`${tx.symbol} ${tx.name}`);
+                          loadRefPriceForSymbol(tx.symbol);
                           window.scrollTo({ top: 0, behavior: 'smooth' });
                         }}
                         className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 text-xs font-bold flex items-center gap-1"

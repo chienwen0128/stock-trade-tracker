@@ -1,5 +1,5 @@
 // ## 頁籤 5：多券商管理、安全規則與 CSV 匯出
-// ## 新增「管理員審核放行 & 徹底註銷清空資料」面板
+// ## 新增「管理員審核放行 & 徹底註銷清空資料」面板 + 「券商排序 & 設為預設」
 import React, { useState } from 'react';
 import {
   Building2,
@@ -12,7 +12,10 @@ import {
   LogOut,
   Users,
   UserCheck,
-  UserX
+  UserX,
+  ArrowUp,
+  ArrowDown,
+  Star,
 } from 'lucide-react';
 import { BROKER_BADGE_COLORS } from '../utils/stockCalc';
 
@@ -22,13 +25,13 @@ service cloud.firestore {
     // 1. 註冊名冊：登入者可建立/讀取自己名冊；管理員可讀寫與刪除所有人名冊
     match /artifacts/{appId}/registry/{userId} {
       allow read, create: if request.auth != null && request.auth.uid == userId;
-      allow read, write, delete: if request.auth != null && request.auth.token.email == 'your.manager.email@gmail.com';
+      allow read, write, delete: if request.auth != null && request.auth.token.email == 'dark01520@gmail.com';
     }
     // 2. 個人交易與券商資料：僅限該 UID 本人 (且已放行) 可讀寫；管理員在執行註銷時可刪除該路徑下所有資料
     match /artifacts/{appId}/users/{userId}/{document=**} {
       allow read, write: if request.auth != null && request.auth.uid == userId
         && get(/databases/$(database)/documents/artifacts/$(appId)/registry/$(userId)).data.status == 'approved';
-      allow read, delete: if request.auth != null && request.auth.token.email == 'your.manager.email@gmail.com';
+      allow read, delete: if request.auth != null && request.auth.token.email == 'dark01520@gmail.com';
     }
   }
 }`;
@@ -44,7 +47,7 @@ export default function SettingsTab({
   onSaveBrokers,
   enrichedTxs,
   onLogout,
-  showToast
+  showToast,
 }) {
   const [editingBroker, setEditingBroker] = useState(null);
   const [copiedRules, setCopiedRules] = useState(false);
@@ -56,7 +59,7 @@ export default function SettingsTab({
     payoutDay: '15',
     minFeeRegular: '20',
     minFeeOddLot: '1',
-    color: 'amber'
+    color: 'amber',
   });
 
   const handleSaveBroker = async (e) => {
@@ -71,7 +74,8 @@ export default function SettingsTab({
       payoutDay: Math.min(28, Math.max(1, parseInt(brokerForm.payoutDay, 10) || 15)),
       minFeeRegular: Math.max(0, parseInt(brokerForm.minFeeRegular, 10) || 20),
       minFeeOddLot: Math.max(0, parseInt(brokerForm.minFeeOddLot, 10) || 1),
-      color: brokerForm.color || 'red'
+      color: brokerForm.color || 'red',
+      isDefault: editingBroker ? !!editingBroker.isDefault : brokers.length === 0,
     };
 
     const updatedBrokers = editingBroker
@@ -87,7 +91,7 @@ export default function SettingsTab({
       payoutDay: '15',
       minFeeRegular: '20',
       minFeeOddLot: '1',
-      color: 'purple'
+      color: 'purple',
     });
   };
 
@@ -96,8 +100,34 @@ export default function SettingsTab({
       showToast('至少需保留一組券商帳戶', 'error');
       return;
     }
+    const targetWasDefault = brokers.find((b) => b.id === brokerId)?.isDefault;
     const updated = brokers.filter((b) => b.id !== brokerId);
+    if (targetWasDefault && updated.length > 0) {
+      updated[0] = { ...updated[0], isDefault: true };
+    }
     await onSaveBrokers(updated, '已移除該券商帳戶');
+  };
+
+  // 調整券商順序（direction: -1 為上移, +1 為下移）
+  const handleMoveBroker = (index, direction) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= brokers.length) return;
+
+    const updated = [...brokers];
+    const [movedItem] = updated.splice(index, 1);
+    updated.splice(targetIndex, 0, movedItem);
+    onSaveBrokers(updated, '已更新券商顯示順序');
+  };
+
+  // 設定某家券商為「預設券商」（並自動將其移至第一順位）
+  const handleSetDefaultBroker = (targetId) => {
+    const updated = brokers.map((b) => ({
+      ...b,
+      isDefault: b.id === targetId,
+    }));
+    updated.sort((a, b) => (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0));
+    const targetName = updated.find((b) => b.id === targetId)?.name || '';
+    onSaveBrokers(updated, `已將「${targetName}」設為預設券商`);
   };
 
   const handleCopyRules = () => {
@@ -111,13 +141,13 @@ export default function SettingsTab({
     const headers = [
       '交易時間', '交易券商', '券商折數', '交易方向', '商品類別',
       '股票代號', '股票名稱', '成交價', '股數', '成交價金',
-      '未折讓手續費', '證交稅', '預估退佣', '預計入帳日', '備註'
+      '未折讓手續費', '證交稅', '預估退佣', '預計入帳日', '備註',
     ];
     const typeLabelMap = {
       BUY: '現股買進',
       SELL: '一般賣出',
       DAY_TRADE_SELL: '當沖賣出(先買後賣)',
-      SHORT_DAY_TRADE_SELL: '當沖先賣(先賣後買)'
+      SHORT_DAY_TRADE_SELL: '當沖先賣(先賣後買)',
     };
     const rows = enrichedTxs.map((tx) => [
       tx.tradeTime.replace('T', ' '),
@@ -134,7 +164,7 @@ export default function SettingsTab({
       tx.tax,
       tx.rebate,
       tx.payoutDateLabel,
-      `"${(tx.note || '').replace(/"/g, '""')}"`
+      `"${(tx.note || '').replace(/"/g, '""')}"`,
     ]);
     const csvContent = '\uFEFF' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -147,6 +177,8 @@ export default function SettingsTab({
     document.body.removeChild(link);
     showToast('已匯出 CSV 報表');
   };
+
+  const hasExplicitDefault = brokers.some((b) => b.isDefault);
 
   return (
     <div className="max-w-3xl mx-auto space-y-6">
@@ -255,60 +287,122 @@ export default function SettingsTab({
         </div>
       )}
 
-      {/* 區塊 A：多券商帳戶管理 */}
+      {/* 區塊 A：多券商帳戶管理（支援排序與預設券商設定） */}
       <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200 dark:border-slate-800 shadow-xs space-y-5">
-        <div className="flex items-center gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
-          <Building2 className="w-5 h-5 text-red-600" />
-          <h2 className="text-base font-bold">我的多券商帳戶與退佣規則</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <Building2 className="w-5 h-5 text-red-600" />
+            <h2 className="text-base font-bold">我的多券商帳戶與退佣規則</h2>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            可使用 ▲▼ 調整下拉選單排序，或點擊「設為預設」
+          </span>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {brokers.map((b) => {
+          {brokers.map((b, idx) => {
             const badgeStyle = BROKER_BADGE_COLORS[b.color] || BROKER_BADGE_COLORS.red;
+            const isDefaultBroker = hasExplicitDefault ? !!b.isDefault : idx === 0;
+
             return (
               <div
                 key={b.id}
-                className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 flex items-start justify-between gap-2"
+                className={`p-4 rounded-xl border transition-all flex flex-col justify-between gap-3 ${
+                  isDefaultBroker
+                    ? 'border-amber-300 dark:border-amber-700 bg-amber-50/30 dark:bg-amber-950/20'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40'
+                }`}
               >
-                <div className="space-y-1">
-                  <span className={`inline-block px-2 py-0.5 rounded text-xs font-bold border ${badgeStyle}`}>
-                    {b.name}
-                  </span>
-                  <div className="text-xs text-slate-600 dark:text-slate-300 font-medium">
-                    折讓：{b.discountRate} 折 · {b.rebateType === 'daily' ? '日退/次日入帳' : `次月 ${b.payoutDay} 日退佣`}
+                <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[11px] font-mono text-slate-400 font-bold">
+                        #{idx + 1}
+                      </span>
+                      <span className={`inline-block px-2 py-0.5 rounded text-xs font-bold border ${badgeStyle}`}>
+                        {b.name}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-600 dark:text-slate-300 font-medium">
+                      折讓：{b.discountRate} 折 · {b.rebateType === 'daily' ? '日退/次日入帳' : `次月 ${b.payoutDay} 日退佣`}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      低消：整股 {b.minFeeRegular}元 / 零股 {b.minFeeOddLot}元
+                    </div>
                   </div>
-                  <div className="text-[11px] text-slate-400">
-                    低消：整股 {b.minFeeRegular}元 / 零股 {b.minFeeOddLot}元
-                  </div>
-                </div>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingBroker(b);
-                      setBrokerForm({
-                        name: b.name,
-                        discountRate: String(b.discountRate),
-                        rebateType: b.rebateType,
-                        payoutDay: String(b.payoutDay),
-                        minFeeRegular: String(b.minFeeRegular),
-                        minFeeOddLot: String(b.minFeeOddLot),
-                        color: b.color || 'red'
-                      });
-                    }}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700"
-                  >
-                    <Edit3 className="w-4 h-4" />
-                  </button>
-                  {brokers.length > 1 && (
+
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
-                      onClick={() => handleDeleteBroker(b.id)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
+                      onClick={() => {
+                        setEditingBroker(b);
+                        setBrokerForm({
+                          name: b.name,
+                          discountRate: String(b.discountRate),
+                          rebateType: b.rebateType,
+                          payoutDay: String(b.payoutDay),
+                          minFeeRegular: String(b.minFeeRegular),
+                          minFeeOddLot: String(b.minFeeOddLot),
+                          color: b.color || 'red',
+                        });
+                      }}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700"
+                      title="編輯券商設定"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Edit3 className="w-4 h-4" />
+                    </button>
+                    {brokers.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteBroker(b.id)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
+                        title="刪除此券商"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* 預設設定與排序控制列 */}
+                <div className="pt-2.5 border-t border-slate-200/70 dark:border-slate-700/70 flex items-center justify-between gap-2">
+                  {isDefaultBroker ? (
+                    <span className="px-2.5 py-1 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-xs font-bold flex items-center gap-1">
+                      <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
+                      預設券商
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleSetDefaultBroker(b.id)}
+                      className="px-2.5 py-1 rounded-lg bg-white hover:bg-amber-50 dark:bg-slate-800 dark:hover:bg-amber-950/40 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-amber-700 text-xs font-semibold flex items-center gap-1 transition-colors"
+                      title="設為下單與截圖匯入的預設券商"
+                    >
+                      <Star className="w-3.5 h-3.5" />
+                      設為預設
                     </button>
                   )}
+
+                  <div className="flex items-center gap-1 bg-white dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700 p-0.5">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => handleMoveBroker(idx, -1)}
+                      className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 disabled:opacity-30 transition-colors"
+                      title="往前移動排序"
+                    >
+                      <ArrowUp className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === brokers.length - 1}
+                      onClick={() => handleMoveBroker(idx, 1)}
+                      className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 disabled:opacity-30 transition-colors"
+                      title="往後移動排序"
+                    >
+                      <ArrowDown className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               </div>
             );
@@ -450,7 +544,7 @@ export default function SettingsTab({
         {isAdmin && (
           <div className="space-y-2 text-xs text-slate-600 dark:text-slate-400">
             <div className="font-bold text-slate-800 dark:text-slate-200 flex items-center justify-between">
-              <span>新版 Firestore 安全隔離規則 (請將規則中的 Email 改為您的 Gmail 後貼至 Firebase)：</span>
+              <span>新版 Firestore 安全隔離規則：</span>
               <button
                 type="button"
                 onClick={handleCopyRules}
