@@ -55,7 +55,7 @@ export default async function handler(req, res) {
       }
     }
 
-    // 4. 驗證通過，由後端安全地呼叫 Google Gemini 2.5 Flash
+    // 4. 驗證通過，由後端安全地呼叫 Google Gemini 3.5 Flash-Lite
     const { base64Data, importMode } = req.body || {};
     if (!base64Data) {
       return res.status(400).json({ error: '缺少圖片資料' });
@@ -90,7 +90,7 @@ export default async function handler(req, res) {
 - "tradeTime": 成交日期與時間（格式 "YYYY-MM-DDTHH:mm"，例如 "2026-12-08T09:15"；若截圖只有日期沒有時間，時間請預設填 "09:00"；若只有月/日如 12/08，年份請補上 ${currentYear}）`;
 
     const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${geminiApiKey}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

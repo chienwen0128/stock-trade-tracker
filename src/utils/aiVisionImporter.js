@@ -3,6 +3,7 @@ import { doc, getDoc } from 'firebase/firestore';
 import { auth, db } from '../config/firebase';
 
 const APP_ID = 'stock-trade-tracker';
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 function compressImageToBase64(file, maxWidth = 1400) {
   return new Promise((resolve, reject) => {
@@ -32,7 +33,7 @@ function compressImageToBase64(file, maxWidth = 1400) {
 }
 
 /**
- * 從 Firestore (artifacts/stock-trade-tracker/system/secrets) 安全讀取共享 Gemini API Key 並辨識截圖
+ * 從 Firestore (artifacts/stock-trade-tracker/system/secrets) 讀取共享 Gemini API Key 並使用 Gemini 3.5 Flash-Lite 辨識截圖
  */
 export async function parseStockScreenshotWithGemini({
   file,
@@ -44,7 +45,6 @@ export async function parseStockScreenshotWithGemini({
     throw new Error('請先登入 Google 帳號才能使用截圖辨識！');
   }
 
-  // 1. 直接從 Firestore system/secrets 讀取管理員設定的 geminiApiKey
   let apiKey = '';
   try {
     const secretRef = doc(db, 'artifacts', APP_ID, 'system', 'secrets');
@@ -63,7 +63,6 @@ export async function parseStockScreenshotWithGemini({
     throw new Error('系統尚未設定 geminiApiKey，請管理員至 Firestore system/secrets 填入！');
   }
 
-  // 2. 壓縮圖片並呼叫 Google Gemini 2.5 Flash
   const base64Data = await compressImageToBase64(file);
   const todayStr = new Date().toISOString().slice(0, 10);
   const currentYear = new Date().getFullYear();
@@ -94,7 +93,7 @@ export async function parseStockScreenshotWithGemini({
 - "tradeTime": 成交日期與時間（格式 "YYYY-MM-DDTHH:mm"，例如 "2026-12-08T09:15"；若截圖只有日期沒有時間，時間請預設填 "09:00"；若只有月/日如 12/08，年份請補上 ${currentYear}）`;
 
   const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
