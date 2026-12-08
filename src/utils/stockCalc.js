@@ -10,7 +10,7 @@ export const DEFAULT_BROKERS = [
     payoutDay: 10,
     minFeeRegular: 20,
     minFeeOddLot: 1,
-    color: 'red'
+    color: 'red',
   },
   {
     id: 'broker_kgi',
@@ -20,8 +20,8 @@ export const DEFAULT_BROKERS = [
     payoutDay: 10,
     minFeeRegular: 20,
     minFeeOddLot: 1,
-    color: 'blue'
-  }
+    color: 'blue',
+  },
 ];
 
 export const POPULAR_STOCKS = [
@@ -34,7 +34,7 @@ export const POPULAR_STOCKS = [
   { code: '0050', name: '元大台灣50', isEtf: true },
   { code: '0056', name: '元大高股息', isEtf: true },
   { code: '00878', name: '國泰永續高股息', isEtf: true },
-  { code: '00919', name: '群益台灣精選高息', isEtf: true }
+  { code: '00919', name: '群益台灣精選高息', isEtf: true },
 ];
 
 export const BROKER_BADGE_COLORS = {
@@ -42,7 +42,7 @@ export const BROKER_BADGE_COLORS = {
   blue: 'bg-blue-100 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800',
   amber: 'bg-amber-100 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800',
   purple: 'bg-purple-100 text-purple-700 border-purple-200 dark:bg-purple-950/60 dark:text-purple-300 dark:border-purple-800',
-  emerald: 'bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+  emerald: 'bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800',
 };
 
 /**
@@ -77,6 +77,8 @@ export function calculateRebate(rawFee, discountRate) {
 export function calculateTax(tradeType, price, shares, isEtf) {
   const isSell =
     tradeType === 'SELL' ||
+    tradeType === 'DAY_SELL' ||
+    tradeType === 'DAY_SHORT_SELL' ||
     tradeType === 'DAY_TRADE_SELL' ||
     tradeType === 'SHORT_DAY_TRADE_SELL';
   if (!isSell) return 0;
@@ -87,7 +89,12 @@ export function calculateTax(tradeType, price, shares, isEtf) {
   let taxRate = 0.003;
   if (isEtf) {
     taxRate = 0.001;
-  } else if (tradeType === 'DAY_TRADE_SELL' || tradeType === 'SHORT_DAY_TRADE_SELL') {
+  } else if (
+    tradeType === 'DAY_SELL' ||
+    tradeType === 'DAY_SHORT_SELL' ||
+    tradeType === 'DAY_TRADE_SELL' ||
+    tradeType === 'SHORT_DAY_TRADE_SELL'
+  ) {
     taxRate = 0.0015;
   }
   return Math.floor(amount * taxRate);
@@ -107,8 +114,37 @@ export function getExpectedPayoutDate(tradeDateStr, broker) {
     nextM = 1;
     nextY += 1;
   }
-  const day = String(Math.min(28, Math.max(1, parseInt(broker.payoutDay || 15, 10)))).padStart(2, '0');
+  const day = String(
+    Math.min(28, Math.max(1, parseInt(broker.payoutDay || broker.rebateDay || 15, 10)))
+  ).padStart(2, '0');
   return `${nextY}-${String(nextM).padStart(2, '0')}-${day}`;
+}
+
+/**
+ * ✅ 供新版 TradeTab.jsx 即時試算列呼叫的整合函式
+ */
+export function calcTradeFees({
+  price = 0,
+  shares = 0,
+  isSell = false,
+  isDayTrade = false,
+  isEtf = false,
+  discount = 10,
+}) {
+  const p = Number(price) || 0;
+  const s = Number(shares) || 0;
+  const amount = Math.round(p * s);
+  if (amount <= 0) {
+    return { amount: 0, rawFee: 0, discountedFee: 0, rebate: 0, tax: 0, netAmount: 0 };
+  }
+  const rawFee = calculateRawFee(p, s, null);
+  const rebate = calculateRebate(rawFee, discount);
+  const discountedFee = Math.max(0, rawFee - rebate);
+  const tradeType = isSell ? (isDayTrade ? 'DAY_TRADE_SELL' : 'SELL') : 'BUY';
+  const tax = calculateTax(tradeType, p, s, isEtf);
+  const netAmount = isSell ? amount - rawFee - tax : -(amount + rawFee);
+
+  return { amount, rawFee, discountedFee, rebate, tax, netAmount };
 }
 
 export const formatCurrency = (num) => {
@@ -116,7 +152,7 @@ export const formatCurrency = (num) => {
   return new Intl.NumberFormat('zh-TW', {
     style: 'currency',
     currency: 'TWD',
-    maximumFractionDigits: 0
+    maximumFractionDigits: 0,
   }).format(val);
 };
 
@@ -129,8 +165,10 @@ export const getPnLColorClass = (val) => {
 };
 
 export const getPnLBgClass = (val) => {
-  if (val > 0) return 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800';
-  if (val < 0) return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800';
+  if (val > 0)
+    return 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800';
+  if (val < 0)
+    return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800';
   return 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
 };
 
