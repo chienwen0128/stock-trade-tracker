@@ -1,4 +1,5 @@
 // ## 頁籤 1：下單表單、即時試算與交易明細
+// ## 頁籤 1：下單表單、即時試算與交易明細
 import React, { useState, useEffect, useRef } from 'react';
 import {
   PlusCircle,
@@ -10,6 +11,10 @@ import {
   Clock,
   Tag,
   Link2,
+  Camera,
+  Sparkles,
+  Upload,
+  X,
 } from 'lucide-react';
 import {
   BROKER_BADGE_COLORS,
@@ -21,6 +26,7 @@ import {
   getPnLColorClass,
 } from '../utils/stockCalc';
 import { loadAllTwStocks, searchTwStocks } from '../utils/twStockApi';
+import { parseStockScreenshotWithGemini } from '../utils/aiVisionImporter';
 
 export default function TradeTab({
   enrichedTxs,
@@ -37,14 +43,14 @@ export default function TradeTab({
     brokerId: defaultBrokerId,
     symbol: '',
     name: '',
-    tradeType: 'BUY', // BUY | SELL | DAY_TRADE_SELL | SHORT_DAY_TRADE_SELL
+    tradeType: 'BUY',
     price: '',
     buyPrice: '',
     sellPrice: '',
     shares: '1000',
     isEtf: false,
     note: '',
-    linkedBuyTxId: null, // 若是點擊歷史買單的「當沖沖銷」，記錄該買單 ID 避免重複建立買單
+    linkedBuyTxId: null,
   });
 
   const [masterStocks, setMasterStocks] = useState([]);
@@ -53,6 +59,14 @@ export default function TradeTab({
   const [showDropdown, setShowDropdown] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const dropdownRef = useRef(null);
+
+  // 📸 AI 影像辨識狀態（透過後端 /api/ocr 安全呼叫，前端無需輸入 API Key）
+  const [showOcrPanel, setShowOcrPanel] = useState(false);
+  const [ocrMode, setOcrMode] = useState('TRADES'); // 'TRADES' | 'INVENTORY'
+  const [ocrBrokerId, setOcrBrokerId] = useState(defaultBrokerId);
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const [ocrResults, setOcrResults] = useState([]);
+  const fileInputRef = useRef(null);
 
   const isDayTradeMode =
     form.tradeType === 'DAY_TRADE_SELL' || form.tradeType === 'SHORT_DAY_TRADE_SELL';
@@ -65,7 +79,10 @@ export default function TradeTab({
     if (!form.brokerId && brokers.length > 0) {
       setForm((prev) => ({ ...prev, brokerId: brokers[0].id }));
     }
-  }, [brokers, form.brokerId]);
+    if (!ocrBrokerId && brokers.length > 0) {
+      setOcrBrokerId(brokers[0].id);
+    }
+  }, [brokers, form.brokerId, ocrBrokerId]);
 
   useEffect(() => {
     if (prefillTrade) {
@@ -92,6 +109,69 @@ export default function TradeTab({
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
+
+  // 處理截圖上傳或貼上
+  const handleProcessImageFile = async (file) => {
+    if (!file) return;
+    setOcrLoading(true);
+    try {
+      const items = await parseStockScreenshotWithGemini({
+        file,
+        importMode: ocrMode,
+        masterStocks,
+      });
+      setOcrResults(items);
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setOcrLoading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  // 支援直接在展開面板時按 Ctrl+V 貼上電腦截圖
+  const handlePasteImage = (e) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type.indexOf('image') !== -1) {
+        const file = items[i].getAsFile();
+        handleProcessImageFile(file);
+        break;
+      }
+    }
+  };
+
+  // 編輯辨識出來的單列欄位
+  const updateOcrRow = (tempId, field, value) => {
+    setOcrResults((prev) =>
+      prev.map((row) => (row.tempId === tempId ? { ...row, [field]: value } : row))
+    );
+  };
+
+  // 批次匯入所有辨識結果
+  const handleBatchImportOcr = () => {
+    if (ocrResults.length === 0) return;
+    const targetBroker = ocrBrokerId || brokers[0]?.id;
+
+    ocrResults.forEach((row) => {
+      if (!row.symbol || !row.price || !row.shares) return;
+      onAddTransaction({
+        brokerId: targetBroker,
+        symbol: row.symbol.toUpperCase(),
+        name: row.name || row.symbol.toUpperCase(),
+        tradeType: row.tradeType,
+        price: Number(row.price),
+        shares: Number(row.shares),
+        isEtf: !!row.isEtf,
+        tradeTime: row.tradeTime,
+        note: ocrMode === 'INVENTORY' ? '截圖期初庫存建倉' : '截圖智慧匯入',
+      });
+    });
+
+    setOcrResults([]);
+    setShowOcrPanel(false);
+  };
 
   const handleStockInputChange = (val) => {
     setSearchKeyword(val);
@@ -147,19 +227,16 @@ export default function TradeTab({
     setShowDropdown(false);
   };
 
-  // 即時試算
   const selectedBroker = brokers.find((b) => b.id === form.brokerId) || brokers[0];
   const discountRate = selectedBroker?.discountRate ?? 10;
   const sharesNum = parseInt(form.shares, 10) || 0;
 
-  // 單筆模式計算
   const singlePriceNum = parseFloat(form.price) || 0;
   const singleAmount = Math.round(singlePriceNum * sharesNum);
   const singleRawFee = calculateRawFee(singlePriceNum, sharesNum, selectedBroker);
   const singleTax = calculateTax(form.tradeType, singlePriceNum, sharesNum, form.isEtf);
   const singleRebate = calculateRebate(singleRawFee, discountRate);
 
-  // 當沖雙價模式計算
   const buyPriceNum = parseFloat(form.buyPrice) || 0;
   const sellPriceNum = parseFloat(form.sellPrice) || 0;
   const hasBothDayTradePrices = isDayTradeMode && buyPriceNum > 0 && sellPriceNum > 0;
@@ -187,14 +264,13 @@ export default function TradeTab({
     return new Date(d - offset).toISOString().slice(0, 19);
   };
 
-  const handleSubmit = async (e) => {
+  const handleSubmit = (e) => {
     e.preventDefault();
     if (!form.symbol || !sharesNum || !form.brokerId) {
       alert('請完整填寫股票代號/名稱、成交股數與券商帳戶！');
       return;
     }
 
-    // 1. 驗證必填金額
     if (isDayTradeMode) {
       if (!buyPriceNum || !sellPriceNum) {
         alert('當沖交易請同時填寫「買進成交價」與「賣出成交價」，買賣成對記錄才能精準沖銷庫存！');
@@ -218,7 +294,6 @@ export default function TradeTab({
     const currentTradeTime = form.tradeTime;
     const isLinkedOffset = !!form.linkedBuyTxId;
 
-    // 2. 檢查通過後立即清空輸入欄位
     setForm((prev) => ({
       ...prev,
       symbol: '',
@@ -233,65 +308,48 @@ export default function TradeTab({
     setSearchKeyword('');
     setShowDropdown(false);
 
-    // 3. 寫入雲端資料庫
-    setSubmitting(true);
-    try {
-      if (isDayTradeMode) {
-        if (isLinkedOffset) {
-          // 情況 A：從既有的「現股買進」點擊「當沖沖銷」-> 買單已存在，只需補一筆當沖賣出即可 1:1 沖銷歸零
-          await onAddTransaction({
-            ...basePayload,
-            tradeType: 'DAY_TRADE_SELL',
-            price: sellPriceNum,
-            tradeTime: addSecondsToIso(currentTradeTime, 1),
-          });
-        } else if (currentTradeType === 'DAY_TRADE_SELL') {
-          // 情況 B：全新「先買後賣」當沖 -> 同時寫入買單 + 賣單，庫存完美歸零
-          await Promise.all([
-            onAddTransaction({
-              ...basePayload,
-              tradeType: 'BUY',
-              price: buyPriceNum,
-              tradeTime: addSecondsToIso(currentTradeTime, 0),
-            }),
-            onAddTransaction({
-              ...basePayload,
-              tradeType: 'DAY_TRADE_SELL',
-              price: sellPriceNum,
-              tradeTime: addSecondsToIso(currentTradeTime, 1),
-            }),
-          ]);
-        } else {
-          // 情況 C：全新「先賣後買」當沖 -> 同時寫入先賣單 + 買進回補單，庫存完美歸零
-          await Promise.all([
-            onAddTransaction({
-              ...basePayload,
-              tradeType: 'SHORT_DAY_TRADE_SELL',
-              price: sellPriceNum,
-              tradeTime: addSecondsToIso(currentTradeTime, 0),
-            }),
-            onAddTransaction({
-              ...basePayload,
-              tradeType: 'BUY',
-              price: buyPriceNum,
-              tradeTime: addSecondsToIso(currentTradeTime, 1),
-            }),
-          ]);
-        }
-      } else {
-        // 情況 D：一般現股買進 / 波段賣出
-        await onAddTransaction({
+    if (isDayTradeMode) {
+      if (isLinkedOffset) {
+        onAddTransaction({
           ...basePayload,
-          tradeType: currentTradeType,
-          price: singlePriceNum,
-          tradeTime: currentTradeTime,
+          tradeType: 'DAY_TRADE_SELL',
+          price: sellPriceNum,
+          tradeTime: addSecondsToIso(currentTradeTime, 1),
+        });
+      } else if (currentTradeType === 'DAY_TRADE_SELL') {
+        onAddTransaction({
+          ...basePayload,
+          tradeType: 'BUY',
+          price: buyPriceNum,
+          tradeTime: addSecondsToIso(currentTradeTime, 0),
+        });
+        onAddTransaction({
+          ...basePayload,
+          tradeType: 'DAY_TRADE_SELL',
+          price: sellPriceNum,
+          tradeTime: addSecondsToIso(currentTradeTime, 1),
+        });
+      } else {
+        onAddTransaction({
+          ...basePayload,
+          tradeType: 'SHORT_DAY_TRADE_SELL',
+          price: sellPriceNum,
+          tradeTime: addSecondsToIso(currentTradeTime, 0),
+        });
+        onAddTransaction({
+          ...basePayload,
+          tradeType: 'BUY',
+          price: buyPriceNum,
+          tradeTime: addSecondsToIso(currentTradeTime, 1),
         });
       }
-    } catch (err) {
-      console.error('寫入交易失敗：', err);
-      alert(`寫入雲端失敗：${err.message}`);
-    } finally {
-      setSubmitting(false);
+    } else {
+      onAddTransaction({
+        ...basePayload,
+        tradeType: currentTradeType,
+        price: singlePriceNum,
+        tradeTime: currentTradeTime,
+      });
     }
   };
 
@@ -312,21 +370,242 @@ export default function TradeTab({
 
   return (
     <div className="space-y-6">
+      {/* 📸 AI 影像辨識上傳與核對面板 */}
+      {showOcrPanel && (
+        <div
+          onPaste={handlePasteImage}
+          className="bg-indigo-50/70 dark:bg-slate-900 border-2 border-indigo-300 dark:border-indigo-700 rounded-2xl p-5 shadow-md space-y-4"
+        >
+          <div className="flex items-center justify-between border-b border-indigo-200 dark:border-slate-800 pb-3">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-5 h-5 text-indigo-600" />
+              <h3 className="text-base font-bold text-indigo-950 dark:text-white">
+                AI 影像辨識匯入（券商交易明細 / 現有庫存截圖）
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowOcrPanel(false)}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Step 1: 截圖類型 + 匯入券商（完全免填 API Key） */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                截圖內容種類
+              </label>
+              <select
+                value={ocrMode}
+                onChange={(e) => setOcrMode(e.target.value)}
+                className="w-full bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+              >
+                <option value="TRADES">交易明細 / 成交回報截圖</option>
+                <option value="INVENTORY">目前庫存 / 持股總覽截圖 (期初建倉)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                歸屬券商帳戶
+              </label>
+              <select
+                value={ocrBrokerId}
+                onChange={(e) => setOcrBrokerId(e.target.value)}
+                className="w-full bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+              >
+                {brokers.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name} ({b.discountRate}折)
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Step 2: 上傳或 Ctrl+V 貼上截圖（含個資裁切隱私提示） */}
+          <div className="space-y-3">
+            <div className="bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 rounded-xl px-3.5 py-2.5 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+              <span className="shrink-0 mt-0.5">🔒</span>
+              <div>
+                <strong>隱私安全提醒：</strong>
+                Google AI Studio 免費層級之傳輸內容可能用於模型改善；上傳對帳單截圖前，
+                <span className="underline font-bold text-red-700 dark:text-red-300">
+                  建議先將圖片最上方顯示「真實姓名、身分證字號或完整證券帳號」的區域裁切掉，只保留股票代號、價格與股數即可
+                </span>
+                。
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white dark:bg-slate-800/60 border border-dashed border-indigo-300 dark:border-slate-700 rounded-xl p-4">
+              <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1">
+                <p className="font-bold">支援各家券商 App 截圖（三竹、元大、凱基、永豐、富邦等）</p>
+                <p className="text-slate-400">
+                  可直接點擊右側按鈕選擇照片，或在電腦上截圖後按 <kbd className="px-1.5 py-0.5 bg-slate-100 dark:bg-slate-700 rounded border text-[10px]">Ctrl + V</kbd> 直接貼上辨識。
+                </p>
+              </div>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={(e) => handleProcessImageFile(e.target.files?.[0])}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={ocrLoading}
+                onClick={() => fileInputRef.current?.click()}
+                className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-2 shrink-0 disabled:opacity-50"
+              >
+                <Upload className="w-4 h-4" />
+                {ocrLoading ? 'AI 正在讀取辨識截圖...' : '上傳截圖開始辨識'}
+              </button>
+            </div>
+          </div>
+
+          {/* Step 3: 辨識結果核對與微調表格 */}
+          {ocrResults.length > 0 && (
+            <div className="space-y-3 bg-white dark:bg-slate-900 rounded-xl p-4 border border-slate-200 dark:border-slate-800">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-indigo-600">
+                  已成功辨識 {ocrResults.length} 筆明細（匯入前可直接在下方修改數字）：
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setOcrResults([])}
+                  className="text-xs text-slate-400 hover:text-red-500"
+                >
+                  清除重來
+                </button>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-400">
+                      <th className="py-2 px-2">時間</th>
+                      <th className="py-2 px-2">方向</th>
+                      <th className="py-2 px-2">代號</th>
+                      <th className="py-2 px-2">名稱</th>
+                      <th className="py-2 px-2">成交價</th>
+                      <th className="py-2 px-2">股數</th>
+                      <th className="py-2 px-2">刪除</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {ocrResults.map((row) => (
+                      <tr key={row.tempId}>
+                        <td className="py-2 px-1">
+                          <input
+                            type="datetime-local"
+                            value={row.tradeTime}
+                            onChange={(e) => updateOcrRow(row.tempId, 'tradeTime', e.target.value)}
+                            className="bg-slate-50 dark:bg-slate-800 border rounded px-2 py-1 text-[11px]"
+                          />
+                        </td>
+                        <td className="py-2 px-1">
+                          <select
+                            value={row.tradeType}
+                            onChange={(e) => updateOcrRow(row.tempId, 'tradeType', e.target.value)}
+                            className="bg-slate-50 dark:bg-slate-800 border rounded px-2 py-1 text-[11px] font-bold"
+                          >
+                            <option value="BUY">現股買進</option>
+                            <option value="SELL">一般賣出</option>
+                            <option value="DAY_TRADE_SELL">當沖賣出</option>
+                            <option value="SHORT_DAY_TRADE_SELL">當沖先賣</option>
+                          </select>
+                        </td>
+                        <td className="py-2 px-1">
+                          <input
+                            type="text"
+                            value={row.symbol}
+                            onChange={(e) => updateOcrRow(row.tempId, 'symbol', e.target.value)}
+                            className="w-16 bg-slate-50 dark:bg-slate-800 border rounded px-2 py-1 font-mono font-bold"
+                          />
+                        </td>
+                        <td className="py-2 px-1">
+                          <input
+                            type="text"
+                            value={row.name}
+                            onChange={(e) => updateOcrRow(row.tempId, 'name', e.target.value)}
+                            className="w-24 bg-slate-50 dark:bg-slate-800 border rounded px-2 py-1"
+                          />
+                        </td>
+                        <td className="py-2 px-1">
+                          <input
+                            type="number"
+                            step="0.01"
+                            value={row.price}
+                            onChange={(e) => updateOcrRow(row.tempId, 'price', e.target.value)}
+                            className="w-20 bg-slate-50 dark:bg-slate-800 border rounded px-2 py-1 font-mono"
+                          />
+                        </td>
+                        <td className="py-2 px-1">
+                          <input
+                            type="number"
+                            value={row.shares}
+                            onChange={(e) => updateOcrRow(row.tempId, 'shares', e.target.value)}
+                            className="w-20 bg-slate-50 dark:bg-slate-800 border rounded px-2 py-1 font-mono"
+                          />
+                        </td>
+                        <td className="py-2 px-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOcrResults((prev) => prev.filter((r) => r.tempId !== row.tempId))
+                            }
+                            className="p-1 text-slate-400 hover:text-red-600"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleBatchImportOcr}
+                className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-xs"
+              >
+                確認無誤，一鍵批次匯入這 {ocrResults.length} 筆資料
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 原有新增交易表單卡片 */}
       <form
         onSubmit={handleSubmit}
         className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4"
       >
-        <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-          <h2 className="text-base font-bold flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+          <div className="flex items-center gap-2">
             <PlusCircle className="w-5 h-5 text-red-600" />
-            新增交易委託紀錄
-          </h2>
-          {masterStocks.length > 0 && (
-            <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              已連線台股總表 ({masterStocks.length} 檔)
-            </span>
-          )}
+            <h2 className="text-base font-bold">新增交易委託紀錄</h2>
+            {masterStocks.length > 0 && (
+              <span className="hidden sm:inline-flex text-[11px] text-emerald-600 dark:text-emerald-400 font-medium items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                已連線台股總表 ({masterStocks.length} 檔)
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowOcrPanel((prev) => !prev)}
+            className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-xs font-bold flex items-center gap-1.5 transition-colors"
+          >
+            <Camera className="w-3.5 h-3.5" />
+            <span>AI 截圖匯入舊帳 / 庫存</span>
+          </button>
         </div>
 
         {/* 交易類型四選一 */}
@@ -358,7 +637,6 @@ export default function TradeTab({
           ))}
         </div>
 
-        {/* 若是從歷史買單點「當沖沖銷」進來，顯示關聯提示 */}
         {form.linkedBuyTxId && (
           <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between text-xs text-amber-800 dark:text-amber-300">
             <div className="flex items-center gap-2 font-medium">
@@ -377,7 +655,6 @@ export default function TradeTab({
           </div>
         )}
 
-        {/* 成交時間 + 券商帳戶 */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label className="block text-xs text-slate-500 mb-1.5 flex items-center gap-1">
@@ -411,7 +688,6 @@ export default function TradeTab({
           </div>
         </div>
 
-        {/* 台股代號或名稱即時搜尋 + 鎖定標的 */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="relative" ref={dropdownRef}>
             <label className="block text-xs text-slate-500 mb-1.5 flex items-center gap-1">
@@ -478,7 +754,6 @@ export default function TradeTab({
           </div>
         </div>
 
-        {/* 價格與股數區：當沖強制雙價成對記錄 vs 波段單價 */}
         {isDayTradeMode ? (
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
@@ -561,7 +836,6 @@ export default function TradeTab({
           </div>
         )}
 
-        {/* 即時試算摘要：當沖雙價模式 */}
         {hasBothDayTradePrices && sharesNum > 0 && (
           <div className="bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl p-3.5 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
             <div>
@@ -591,7 +865,6 @@ export default function TradeTab({
           </div>
         )}
 
-        {/* 即時試算摘要：波段單筆模式 */}
         {!isDayTradeMode && singlePriceNum > 0 && sharesNum > 0 && (
           <div className="bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl p-3.5 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div>
@@ -620,9 +893,7 @@ export default function TradeTab({
           disabled={submitting}
           className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-sm transition-all shadow-xs disabled:opacity-50"
         >
-          {submitting
-            ? '正在寫入雲端帳本...'
-            : isDayTradeMode
+          {isDayTradeMode
             ? form.linkedBuyTxId
               ? '確認沖銷此筆買單（補記賣單並歸零庫存）'
               : `確認新增成對當沖（${form.tradeType === 'DAY_TRADE_SELL' ? '先買後賣' : '先賣後買'}，買賣成對寫入）`
@@ -640,7 +911,7 @@ export default function TradeTab({
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center">
             <p className="text-sm font-bold">目前尚無任何交易紀錄</p>
             <p className="text-xs text-slate-400 mt-1">
-              請於上方輸入股票代號或名稱，新增您的第一筆買賣或當沖明細。
+              請於上方輸入股票代號或名稱，或使用「AI 截圖匯入」快速轉入舊資料。
             </p>
           </div>
         ) : (

@@ -21,12 +21,14 @@ import InventoryTab from './components/InventoryTab';
 import RealizedTab from './components/RealizedTab';
 import RebateTab from './components/RebateTab';
 import SettingsTab from './components/SettingsTab';
+import ChangelogTab, { VersionWelcomeModal } from './components/ChangelogTab';
 import {
   TrendingUp,
   Briefcase,
   CheckCircle,
   Coins,
   Settings,
+  Megaphone,
   LogOut,
   Clock,
   ShieldAlert,
@@ -61,6 +63,10 @@ export default function App() {
 
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [toast, setToast] = useState(null);
+
+  // 版本公告狀態
+  const [releases, setReleases] = useState([]);
+  const [unseenRelease, setUnseenRelease] = useState(null);
 
   const showToast = (msg, type = 'success') => {
     setToast({ msg, type });
@@ -145,7 +151,7 @@ export default function App() {
     });
 
     return () => unsub();
-  }, []);
+  }, [user]);
 
   // 2. 監聽個人專屬隔離資料
   useEffect(() => {
@@ -195,6 +201,31 @@ export default function App() {
     });
     return () => unsubAll();
   }, [user, isAdmin, memberStatus]);
+
+  // 4. 全站監聽更版公告與未讀新版彈窗通知
+  useEffect(() => {
+    if (!user || memberStatus !== 'approved' || !db) return;
+    const changelogRef = doc(db, 'artifacts', APP_ID, 'system', 'changelog');
+    const unsub = onSnapshot(
+      changelogRef,
+      (snap) => {
+        const list = snap.exists() ? snap.data().releases || [] : [];
+        setReleases(list);
+
+        if (list.length > 0) {
+          const latest = list[0];
+          const seenVersionId = localStorage.getItem('seen_system_release_id');
+          if (seenVersionId !== latest.id) {
+            setUnseenRelease(latest);
+          }
+        }
+      },
+      (err) => {
+        console.warn('讀取更版公告提示（請確認 Firestore 規則已包含 system/{docId}）：', err);
+      }
+    );
+    return () => unsub();
+  }, [user, memberStatus]);
 
   const { enrichedTxs, openPositions, openShortPositions, realizedTrades } = useMemo(() => {
     return processMultiBrokerPortfolio(transactions, brokers, marketPrices);
@@ -377,7 +408,34 @@ export default function App() {
     showToast(`已註銷 ${email} 並清空所有資料`);
   };
 
-  // ✅ 恢復動態 Loading Spinner 畫面
+  // 管理員發布新版本
+  const handlePublishRelease = async (newRelease) => {
+    if (!isAdmin || !db) return;
+    const changelogRef = doc(db, 'artifacts', APP_ID, 'system', 'changelog');
+    const updatedList = [newRelease, ...releases];
+    await setDoc(changelogRef, { releases: updatedList }, { merge: true });
+    localStorage.setItem('seen_system_release_id', newRelease.id);
+    showToast(`已成功發布 ${newRelease.version} 更新公告！`);
+  };
+
+  // 管理員刪除版本紀錄
+  const handleDeleteRelease = async (releaseId) => {
+    if (!isAdmin || !db) return;
+    const changelogRef = doc(db, 'artifacts', APP_ID, 'system', 'changelog');
+    const updatedList = releases.filter((r) => r.id !== releaseId);
+    await setDoc(changelogRef, { releases: updatedList }, { merge: true });
+    showToast('已刪除該筆版本紀錄');
+  };
+
+  // 使用者關閉新版歡迎彈窗
+  const handleDismissWelcomeModal = () => {
+    if (unseenRelease) {
+      localStorage.setItem('seen_system_release_id', unseenRelease.id);
+    }
+    setUnseenRelease(null);
+  };
+
+  // ✅ 動態 Loading Spinner 畫面
   if (authLoading) {
     return (
       <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-4 text-slate-100">
@@ -434,12 +492,15 @@ export default function App() {
     );
   }
 
+  const currentVersionLabel = releases[0]?.version || 'v1.0.0';
+
   const tabs = [
-    { id: 'trade', label: '交易記帳', icon: TrendingUp },
-    { id: 'inventory', label: '目前庫存', icon: Briefcase },
-    { id: 'realized', label: '已實現損益', icon: CheckCircle },
-    { id: 'rebate', label: '退佣對帳', icon: Coins },
-    { id: 'settings', label: '券商與安全', icon: Settings },
+    { id: 'trade', label: '交易記帳', mobileLabel: '記帳', icon: TrendingUp },
+    { id: 'inventory', label: '目前庫存', mobileLabel: '庫存', icon: Briefcase },
+    { id: 'realized', label: '已實現損益', mobileLabel: '損益', icon: CheckCircle },
+    { id: 'rebate', label: '退佣對帳', mobileLabel: '退佣', icon: Coins },
+    { id: 'settings', label: '券商與安全', mobileLabel: '設定', icon: Settings },
+    { id: 'changelog', label: `版本公告 (${currentVersionLabel})`, mobileLabel: currentVersionLabel, icon: Megaphone },
   ];
 
   return (
@@ -457,7 +518,17 @@ export default function App() {
               台股
             </div>
             <div>
-              <h1 className="text-sm font-bold leading-none">台股庫存與當沖退佣系統</h1>
+              <div className="flex items-center gap-2">
+                <h1 className="text-sm font-bold leading-none">台股庫存與當沖退佣系統</h1>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('changelog')}
+                  className="px-1.5 py-0.5 rounded bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 font-mono text-[10px] font-extrabold hover:bg-red-100 transition-colors"
+                  title="點擊查看系統更版紀錄"
+                >
+                  {currentVersionLabel}
+                </button>
+              </div>
               <span className="text-[11px] text-slate-400">{user.email}</span>
             </div>
           </div>
@@ -622,9 +693,18 @@ export default function App() {
             showToast={showToast}
           />
         )}
+
+        {activeTab === 'changelog' && (
+          <ChangelogTab
+            releases={releases}
+            isAdmin={isAdmin}
+            onPublishRelease={handlePublishRelease}
+            onDeleteRelease={handleDeleteRelease}
+          />
+        )}
       </main>
 
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 grid grid-cols-5">
+      <nav className="md:hidden fixed bottom-0 inset-x-0 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 grid grid-cols-6">
         {tabs.map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
@@ -638,7 +718,7 @@ export default function App() {
               }`}
             >
               <Icon className="w-4 h-4" />
-              <span>{tab.label}</span>
+              <span>{tab.mobileLabel}</span>
             </button>
           );
         })}
@@ -673,6 +753,12 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* 新版本自動彈出公告視窗 */}
+      <VersionWelcomeModal
+        latestRelease={unseenRelease}
+        onDismiss={handleDismissWelcomeModal}
+      />
     </div>
   );
 }
