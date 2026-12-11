@@ -59,6 +59,7 @@ export default function App() {
   const [paidBatches, setPaidBatches] = useState({});
   const [pnlMode, setPnlMode] = useState('true');
   const [prefillTrade, setPrefillTrade] = useState(null);
+  const [syncConfig, setSyncConfig] = useState({ syncToken: '', gasWebAppUrl: '' });
 
   const [filterBroker, setFilterBroker] = useState('ALL');
   const [filterMonth, setFilterMonth] = useState('ALL');
@@ -399,6 +400,37 @@ export default function App() {
     }
   };
 
+  const handleGenerateSyncToken = async () => {
+    if (!user) return;
+    const newToken = `sync_${user.uid.slice(0, 6)}_${Math.random().toString(36).slice(2, 10)}`;
+    const nextConfig = { ...syncConfig, syncToken: newToken };
+    setSyncConfig(nextConfig);
+
+    await setDoc(
+      doc(db, 'artifacts', APP_ID, 'sync_tokens', newToken),
+      { uid: user.uid, email: user.email, updatedAt: getLocalDateTimeString() },
+      { merge: true }
+    );
+    await setDoc(
+      doc(db, 'artifacts', APP_ID, 'users', user.uid, 'config', 'settings'),
+      { syncConfig: nextConfig },
+      { merge: true }
+    );
+    showToast('已產生專屬結轉金鑰');
+  };
+
+  const handleSaveGasUrl = async (url) => {
+    if (!user) return;
+    const nextConfig = { ...syncConfig, gasWebAppUrl: (url || '').trim() };
+    setSyncConfig(nextConfig);
+    await setDoc(
+      doc(db, 'artifacts', APP_ID, 'users', user.uid, 'config', 'settings'),
+      { syncConfig: nextConfig },
+      { merge: true }
+    );
+    showToast('已儲存結轉觸發網址');
+  };
+  
   const handleApproveMember = async (targetUid, email) => {
     if (!isAdmin) return;
     await setDoc(
@@ -657,7 +689,8 @@ export default function App() {
             onRequestDelete={(tx) => setDeleteTarget(tx)}
             prefillTrade={prefillTrade}
             onClearPrefill={() => setPrefillTrade(null)}
-            onGoToHistory={() => setActiveTab('history')}
+            onGoToHistory={() => setActiveTab('history')}syncConfig={syncConfig}
+            showToast={showToast}
           />
         )}
 
@@ -722,6 +755,9 @@ export default function App() {
             enrichedTxs={enrichedTxs}
             onLogout={() => signOut(auth)}
             showToast={showToast}
+            syncConfig={syncConfig}
+            onGenerateSyncToken={handleGenerateSyncToken}
+            onSaveGasUrl={handleSaveGasUrl}
           />
         )}
 

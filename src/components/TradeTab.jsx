@@ -1,46 +1,21 @@
 // ## 頁籤 1：下單表單、即時試算與交易明細
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
-  PlusCircle,
-  Trash2,
-  ArrowRightLeft,
-  Search,
-  CheckCircle2,
-  Building2,
-  Clock,
-  Tag,
-  Link2,
-  Camera,
-  Sparkles,
-  Upload,
-  X,
-  RefreshCw,
+  PlusCircle, Trash2, ArrowRightLeft, Search, CheckCircle2, Building2,
+  Clock, Tag, Link2, Camera, Sparkles, Upload, X, RefreshCw,
 } from 'lucide-react';
 import {
-  BROKER_BADGE_COLORS,
-  calculateRawFee,
-  calculateRebate,
-  calculateTax,
-  formatCurrency,
-  getLocalDateTimeString,
-  getPnLColorClass,
+  BROKER_BADGE_COLORS, calculateRawFee, calculateRebate, calculateTax,
+  formatCurrency, getLocalDateTimeString, getPnLColorClass,
 } from '../utils/stockCalc';
 import {
-  loadAllTwStocks,
-  searchTwStocks,
-  calcTwLimitPrices,
-  fetchTwStockRefPrice,
+  loadAllTwStocks, searchTwStocks, calcTwLimitPrices, fetchTwStockRefPrice,
 } from '../utils/twStockApi';
 import { parseStockScreenshotWithGemini } from '../utils/aiVisionImporter';
 
 export default function TradeTab({
-  enrichedTxs,
-  brokers,
-  onAddTransaction,
-  onRequestDelete,
-  prefillTrade,
-  onClearPrefill,
-  onGoToHistory
+  enrichedTxs, brokers, onAddTransaction, onRequestDelete, prefillTrade,
+  onClearPrefill, onGoToHistory, syncConfig, showToast
 }) {
   const preferredBrokerId =
     brokers.find((b) => b.isDefault)?.id || brokers[0]?.id || '';
@@ -285,6 +260,25 @@ export default function TradeTab({
     setShowDropdown(false);
     loadRefPriceForSymbol(stock.code);
   };
+  
+
+  // 🔄 13:30 盤後自動結轉狀態
+  const checkAfterMarketClose = () => {
+    const twNow = new Date(
+      new Date().toLocaleString('en-US', { timeZone: 'Asia/Taipei' })
+    );
+    const mins = twNow.getHours() * 60 + twNow.getMinutes();
+    return mins >= 13 * 60 + 30; // 13:30 = 810 分鐘
+  };
+  const [isAfter1330, setIsAfter1330] = useState(checkAfterMarketClose);
+  const [syncingTrades, setSyncingTrades] = useState(false);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setIsAfter1330(checkAfterMarketClose());
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
 
   // 🎯 常駐快捷按鈕元件：市價 / 跌停 / 平盤 / 漲停
   const renderLimitQuickButtons = (targetField, disabled = false) => {
@@ -473,6 +467,35 @@ export default function TradeTab({
       });
     }
   };
+
+  
+  const handleTriggerDailySync = async () => {
+    if (!syncConfig?.gasWebAppUrl) {
+      const msg = '請先至「券商與安全」設定您的結轉觸發網址';
+      if (showToast) showToast(msg, 'error');
+      else alert(msg);
+      return;
+    }
+    setSyncingTrades(true);
+    try {
+      const resp = await fetch(syncConfig.gasWebAppUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'SYNC_TODAY' }),
+      });
+      const result = await resp.json();
+      const msg = result.message || '今日交易明細結轉完成！';
+      if (showToast) showToast(msg);
+      else alert(msg);
+    } catch (err) {
+      const msg = '結轉連線失敗：' + err.message;
+      if (showToast) showToast(msg, 'error');
+      else alert(msg);
+    } finally {
+      setSyncingTrades(false);
+    }
+  };
+
 
   const getTypeBadge = (type) => {
     switch (type) {
@@ -714,6 +737,44 @@ export default function TradeTab({
                 已連線台股總表 ({masterStocks.length} 檔)
               </span>
             )}
+          </div>
+          
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              disabled={!isAfter1330 || syncingTrades}
+              onClick={handleTriggerDailySync}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                isAfter1330
+                  ? 'bg-red-600 hover:bg-red-700 text-white shadow-xs'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
+              }`}
+              title={
+                isAfter1330
+                  ? '立即結轉今日五家券商成交明細'
+                  : '台股 13:30 收盤後開放主動結轉'
+              }
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${syncingTrades ? 'animate-spin' : ''}`}
+              />
+              <span>
+                {syncingTrades
+                  ? '結轉中...'
+                  : isAfter1330
+                  ? '結轉今日明細'
+                  : '13:30 開放結轉'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowOcrPanel((prev) => !prev)}
+              className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-xs font-bold flex items-center gap-1.5 transition-colors"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span>AI 截圖匯入舊帳 / 庫存</span>
+            </button>
           </div>
 
           <button

@@ -1,23 +1,12 @@
 // ## 頁籤 5：多券商管理、安全規則與 CSV 匯出
 // ## 新增「管理員審核放行 & 徹底註銷清空資料」面板 + 「券商排序 & 設為預設」
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
-  Building2,
-  Edit3,
-  Trash2,
-  ShieldCheck,
-  Check,
-  Copy,
-  Download,
-  LogOut,
-  Users,
-  UserCheck,
-  UserX,
-  ArrowUp,
-  ArrowDown,
-  Star,
+  Building2, Edit3, Trash2, ShieldCheck, Check, Copy, Download, LogOut, Users, UserCheck, UserX,
+  ArrowUp, ArrowDown, Star, RefreshCw, KeyRound, Link2
 } from 'lucide-react';
 import { BROKER_BADGE_COLORS } from '../utils/stockCalc';
+
 
 const FIRESTORE_RULES_SNIPPET = `rules_version = '2';
 service cloud.firestore {
@@ -37,17 +26,8 @@ service cloud.firestore {
 }`;
 
 export default function SettingsTab({
-  user,
-  isAdmin,
-  maxUsers,
-  allMembers,
-  onApproveMember,
-  onRevokeAndPurgeMember,
-  brokers,
-  onSaveBrokers,
-  enrichedTxs,
-  onLogout,
-  showToast,
+  user, isAdmin, maxUsers, allMembers, onApproveMember, onRevokeAndPurgeMember, brokers,
+  onSaveBrokers, enrichedTxs, onLogout, showToast, syncConfig, onGenerateSyncToken, onSaveGasUrl
 }) {
   const [editingBroker, setEditingBroker] = useState(null);
   const [copiedRules, setCopiedRules] = useState(false);
@@ -61,6 +41,13 @@ export default function SettingsTab({
     minFeeOddLot: '1',
     color: 'amber',
   });
+
+  const [gasUrlInput, setGasUrlInput] = useState(syncConfig?.gasWebAppUrl || '');
+
+  useEffect(() => {
+    setGasUrlInput(syncConfig?.gasWebAppUrl || '');
+  }, [syncConfig?.gasWebAppUrl]);
+
 
   const handleSaveBroker = async (e) => {
     e.preventDefault();
@@ -521,7 +508,81 @@ export default function SettingsTab({
         </form>
       </div>
 
-      {/* 區塊 B：帳號安全與資料匯出 */}
+      {/* 區塊 B：盤後自動結轉與 API 預留設定 */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-5 h-5 text-red-600" />
+            <h3 className="text-base font-bold">盤後自動結轉設定（五家券商 Email / 預留 API）</h3>
+          </div>
+          <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">
+            多帳號獨立隔離
+          </span>
+        </div>
+
+        <p className="text-xs text-slate-500 leading-relaxed">
+          支援 <strong>兆豐、台新、國泰、元大、凱基</strong> 成交回報信自動解析入帳，並已預留官方 Open API 接口。請確保上方券商列表名稱包含這五家關鍵字，系統將自動套用各家折讓率。
+        </p>
+
+        {/* 1. 專屬結轉金鑰 */}
+        <div className="space-y-1.5">
+          <label className="block text-xs font-bold text-slate-600 dark:text-slate-300">
+            1. 您的專屬帳號結轉金鑰（貼入 Google Apps Script 的 SYNC_TOKEN）
+          </label>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              readOnly
+              value={syncConfig?.syncToken || '尚未產生金鑰'}
+              className="flex-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-mono"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                if (syncConfig?.syncToken) {
+                  navigator.clipboard.writeText(syncConfig.syncToken);
+                  showToast('已複製專屬結轉金鑰');
+                }
+              }}
+              className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-xs font-bold flex items-center gap-1"
+            >
+              <Copy className="w-3.5 h-3.5" /> 複製
+            </button>
+            <button
+              type="button"
+              onClick={onGenerateSyncToken}
+              className="px-3 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1"
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> 產生/重設
+            </button>
+          </div>
+        </div>
+
+        {/* 2. GAS Web App 觸發網址（供手機 13:30 按鈕主動結轉用） */}
+        <div className="space-y-1.5">
+          <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1">
+            <Link2 className="w-3.5 h-3.5" /> 2. Google Apps Script Web App 網址（供 13:30 主動結轉按鈕呼叫）
+          </label>
+          <div className="flex gap-2">
+            <input
+              type="url"
+              placeholder="https://script.google.com/macros/s/AKfycbwslrCnwtf98YCDgdqoU4dtENJbQI-rOfwIxaavpiJaj9hk0WzyL2TT7HXfOPfaVacV/exec"
+              value={gasUrlInput}
+              onChange={(e) => setGasUrlInput(e.target.value)}
+              className="flex-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-mono"
+            />
+            <button
+              type="button"
+              onClick={() => onSaveGasUrl(gasUrlInput)}
+              className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-700 text-white text-xs font-bold"
+            >
+              儲存網址
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 區塊 C：帳號安全與資料匯出 */}
       <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
         <div className="flex items-center gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
           <ShieldCheck className="w-5 h-5 text-emerald-600" />
