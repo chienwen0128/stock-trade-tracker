@@ -794,15 +794,6 @@ export default function TradeTab({
               <span>AI 截圖匯入舊帳 / 庫存</span>
             </button>
           </div>
-
-          <button
-            type="button"
-            onClick={() => setShowOcrPanel((prev) => !prev)}
-            className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-xs font-bold flex items-center gap-1.5 transition-colors"
-          >
-            <Camera className="w-3.5 h-3.5" />
-            <span>AI 截圖匯入舊帳 / 庫存</span>
-          </button>
         </div>
 
         {/* 交易類型四選一 */}
