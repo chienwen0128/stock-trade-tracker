@@ -1,5 +1,5 @@
 // api/auto-sync-trades.js
-// 免 Firebase Admin 私鑰版：直接共用 src/config/firebase.js，支援 userEmail 免金鑰反查 registry 與 syncToken 雙模式
+// 免 Firebase Admin 私鑰版：共用 src/config/firebase.js，支援 userEmail / syncToken 雙模式、Gemini 信件解析與 pending_trades 合併結轉
 import { firebaseConfig, APP_ID } from '../src/config/firebase.js';
 
 const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
@@ -39,6 +39,7 @@ function fromFirestoreDoc(doc) {
   return out;
 }
 
+// 根據券商中文關鍵字對應系統內的 brokerId
 function resolveBrokerId(brokerNameRaw, userBrokers = []) {
   const keywords = ['兆豐', '台新', '國泰', '元大', '凱基'];
   const matchedKw = keywords.find((kw) => (brokerNameRaw || '').includes(kw));
@@ -47,6 +48,64 @@ function resolveBrokerId(brokerNameRaw, userBrokers = []) {
     if (found) return found.id;
   }
   return userBrokers[0]?.id || 'megasec';
+}
+
+// 呼叫 Gemini 2.5 Flash 解析五家券商成交回報信（含 HTML 表格格式）
+async function parseEmailsWithGemini(rawEmails = [], tradeDate = '') {
+  const apiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
+  if (!apiKey || !Array.isArray(rawEmails) || rawEmails.length === 0) return [];
+
+  const combinedText = rawEmails
+    .map((e, idx) => `--- 信件 ${idx + 1}（券商：${e.brokerName}）---\n${e.content}`)
+    .join('\n\n');
+
+  const prompt = `
+你是台股券商成交回報信解析器。請從以下一或多封券商 Email（支援兆豐、台新、國泰、元大、凱基）中提取【所有已成交明細】，並嚴格回傳 JSON 陣列（不要包含 markdown 標記）。
+日期為：${tradeDate}。
+
+欄位格式：
+[
+  {
+    "brokerName": "兆豐 或 台新 或 國泰 或 元大 或 凱基",
+    "symbol": "股票代號(純數字或代碼，例如 2330、0050)",
+    "name": "股票名稱",
+    "tradeType": "BUY | SELL | DAY_TRADE_SELL | SHORT_DAY_TRADE_SELL",
+    "price": 數字成交單價,
+    "shares": 數字成交股數(若寫1張請換算為1000，若寫1000股則填1000),
+    "tradeTime": "${tradeDate}THH:mm:ss(若信內有成交時間請帶入，若無具體時間請填 ${tradeDate}T13:30:00)",
+    "orderNo": "委託書號或成交序號(若無則留空字串)"
+  }
+]
+規則說明：
+- 忽略「委託失敗、刪單、未成交」的紀錄，只提取「已成交」明細。
+- 一般現股買進或當沖買進，tradeType 填 "BUY"。
+- 明確標示現股當沖賣出，tradeType 填 "DAY_TRADE_SELL"；先賣後買當沖賣出填 "SHORT_DAY_TRADE_SELL"；一般現股賣出填 "SELL"。
+
+信件內容如下：
+${combinedText}
+`;
+
+  const resp = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { responseMimeType: 'application/json' },
+      }),
+    }
+  );
+
+  if (!resp.ok) return [];
+  const data = await resp.json();
+  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+  try {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
 }
 
 // 統一驗證身分：優先使用 userEmail 反查 registry，若無則使用 syncToken 反查 sync_tokens
@@ -114,11 +173,21 @@ export default async function handler(req, res) {
 
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method Not Allowed' });
 
-    // 2. POST：合併 pending_trades（盤中推播暫存）與外部傳入的 trades
-    const { source = 'EMAIL_GAS', trades = [] } = req.body || {};
+    // 2. POST：合併 rawEmails (Gemini解析)、pending_trades (盤中推播暫存) 與外部傳入的 trades
+    const { source = 'EMAIL_GAS', trades = [], rawEmails = [], tradeDate = '' } = req.body || {};
     const mergedTrades = Array.isArray(trades) ? [...trades] : [];
     const pendingDocPaths = [];
 
+    // 2a. 解析 GAS 傳來的原始信件內文
+    if (Array.isArray(rawEmails) && rawEmails.length > 0) {
+      const fallbackDate = new Date(
+        new Date().toLocaleString('en-US', { timeZone: 'Asia/Taipei' })
+      ).toISOString().slice(0, 10);
+      const geminiTrades = await parseEmailsWithGemini(rawEmails, tradeDate || fallbackDate);
+      mergedTrades.push(...geminiTrades);
+    }
+
+    // 2b. 讀取尚未結轉的盤中推播暫存單
     const pendingListResp = await fetch(
       `${FIRESTORE_BASE}/artifacts/${APP_ID}/users/${uid}/pending_trades?key=${FIREBASE_API_KEY}`
     );
