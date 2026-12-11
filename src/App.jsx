@@ -179,6 +179,7 @@ export default function App() {
         }
         if (data.marketPrices) setMarketPrices(data.marketPrices);
         if (data.paidBatches) setPaidBatches(data.paidBatches);
+        if (data.syncConfig) setSyncConfig(data.syncConfig);
       }
     });
 

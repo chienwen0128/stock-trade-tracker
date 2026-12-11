@@ -1,26 +1,47 @@
 // api/auto-sync-trades.js
-// 統一成交明細結轉寫入接口（支援 GET 查詢 API 同步狀態 + POST 寫入 Email GAS / 券商 Open API）
-import { initializeApp, getApps, cert } from 'firebase-admin/app';
-import { getFirestore } from 'firebase-admin/firestore';
+// 免 Firebase Admin 私鑰版：直接共用 src/config/firebase.js，支援 userEmail 免金鑰反查 registry 與 syncToken 雙模式
+import { firebaseConfig, APP_ID } from '../src/config/firebase.js';
 
-if (!getApps().length) {
-  initializeApp({
-    credential: cert({
-      projectId: process.env.FIREBASE_PROJECT_ID,
-      clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-      privateKey: process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
-    }),
-  });
+const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+const FIREBASE_API_KEY = firebaseConfig.apiKey;
+const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+
+// 將 JS 物件轉為 Firestore REST Value 格式
+function toFirestoreFields(obj) {
+  const fields = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === null || v === undefined) continue;
+    if (typeof v === 'boolean') fields[k] = { booleanValue: v };
+    else if (typeof v === 'number') {
+      fields[k] = Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+    } else if (Array.isArray(v)) {
+      fields[k] = { arrayValue: { values: v.map((item) => ({ stringValue: String(item) })) } };
+    } else {
+      fields[k] = { stringValue: String(v) };
+    }
+  }
+  return fields;
 }
 
-const db = getFirestore();
-const APP_ID = 'stock-trade-tracker-5users'; // 請確認與 firebase.js / App.jsx 的 APP_ID 一致
+// 將 Firestore REST Document 解析為一般 JS 物件
+function fromFirestoreDoc(doc) {
+  const out = {};
+  if (!doc || !doc.fields) return out;
+  for (const [k, val] of Object.entries(doc.fields)) {
+    if ('stringValue' in val) out[k] = val.stringValue;
+    else if ('integerValue' in val) out[k] = Number(val.integerValue);
+    else if ('doubleValue' in val) out[k] = Number(val.doubleValue);
+    else if ('booleanValue' in val) out[k] = val.booleanValue;
+    else if ('arrayValue' in val) {
+      out[k] = (val.arrayValue.values || []).map((x) => x.stringValue || x.integerValue || '');
+    }
+  }
+  return out;
+}
 
-// 根據券商中文關鍵字，自動對應系統內的 brokerId
 function resolveBrokerId(brokerNameRaw, userBrokers = []) {
   const keywords = ['兆豐', '台新', '國泰', '元大', '凱基'];
   const matchedKw = keywords.find((kw) => (brokerNameRaw || '').includes(kw));
-
   if (matchedKw && Array.isArray(userBrokers)) {
     const found = userBrokers.find((b) => (b.name || '').includes(matchedKw));
     if (found) return found.id;
@@ -28,92 +49,122 @@ function resolveBrokerId(brokerNameRaw, userBrokers = []) {
   return userBrokers[0]?.id || 'megasec';
 }
 
-// 判斷是否為 ETF（00 開頭）
-function checkIsEtf(symbol) {
-  return /^00\d+/.test(String(symbol || '').trim());
+// 統一驗證身分：優先使用 userEmail 反查 registry，若無則使用 syncToken 反查 sync_tokens
+async function resolveUserUid({ userEmail, syncToken }) {
+  const cleanEmail = String(userEmail || '').trim().toLowerCase();
+  if (cleanEmail) {
+    const regResp = await fetch(
+      `${FIRESTORE_BASE}/artifacts/${APP_ID}/registry?key=${FIREBASE_API_KEY}`
+    );
+    if (regResp.ok) {
+      const regJson = await regResp.json();
+      for (const doc of regJson.documents || []) {
+        const m = fromFirestoreDoc(doc);
+        if ((m.email || '').toLowerCase() === cleanEmail && m.status === 'approved') {
+          return doc.name.split('/').pop();
+        }
+      }
+    }
+    throw new Error(`帳號 ${cleanEmail} 尚未核准或未在白名單名冊中`);
+  }
+
+  if (syncToken) {
+    const tokenResp = await fetch(
+      `${FIRESTORE_BASE}/artifacts/${APP_ID}/sync_tokens/${encodeURIComponent(syncToken)}?key=${FIREBASE_API_KEY}`
+    );
+    if (!tokenResp.ok) {
+      throw new Error('無效的結轉金鑰，請至系統設定重新產生');
+    }
+    const tokenData = fromFirestoreDoc(await tokenResp.json());
+    if (!tokenData.uid) throw new Error('金鑰未綁定有效帳號');
+    return tokenData.uid;
+  }
+
+  throw new Error('缺少 userEmail 或 syncToken 身分驗證參數');
 }
 
 export default async function handler(req, res) {
-  // 允許 CORS 供前端與 GAS 呼叫
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') return res.status(200).end();
 
   try {
-    // ==========================================
+    const payload = req.method === 'GET' ? req.query || {} : req.body || {};
+    let uid = '';
+    try {
+      uid = await resolveUserUid({
+        userEmail: payload.userEmail,
+        syncToken: payload.syncToken,
+      });
+    } catch (authErr) {
+      return res.status(403).json({ error: authErr.message });
+    }
+
     // 1. GET：供 GAS 查詢今日哪些券商已由「官方 API」同步完成
-    // ==========================================
     if (req.method === 'GET') {
-      const { syncToken, date } = req.query || {};
-      if (!syncToken) return res.status(401).json({ error: '缺少 syncToken' });
-
-      const tokenSnap = await db.doc(`artifacts/${APP_ID}/sync_tokens/${syncToken}`).get();
-      if (!tokenSnap.exists) return res.status(403).json({ error: '無效的金鑰' });
-
-      const { uid } = tokenSnap.data();
-      const targetDate = date || new Date().toISOString().slice(0, 10);
-      const logSnap = await db
-        .doc(`artifacts/${APP_ID}/users/${uid}/sync_logs/${targetDate}`)
-        .get();
-
-      const apiSyncedBrokers = logSnap.exists ? logSnap.data().apiSyncedBrokers || [] : [];
-      return res.status(200).json({ ok: true, apiSyncedBrokers });
+      const targetDate = req.query?.date || new Date().toISOString().slice(0, 10);
+      const logResp = await fetch(
+        `${FIRESTORE_BASE}/artifacts/${APP_ID}/users/${uid}/sync_logs/${targetDate}?key=${FIREBASE_API_KEY}`
+      );
+      if (!logResp.ok) return res.status(200).json({ ok: true, apiSyncedBrokers: [] });
+      const logData = fromFirestoreDoc(await logResp.json());
+      return res.status(200).json({ ok: true, apiSyncedBrokers: logData.apiSyncedBrokers || [] });
     }
 
-    if (req.method !== 'POST') {
-      return res.status(405).json({ error: 'Method Not Allowed' });
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Method Not Allowed' });
+
+    // 2. POST：合併 pending_trades（盤中推播暫存）與外部傳入的 trades
+    const { source = 'EMAIL_GAS', trades = [] } = req.body || {};
+    const mergedTrades = Array.isArray(trades) ? [...trades] : [];
+    const pendingDocPaths = [];
+
+    const pendingListResp = await fetch(
+      `${FIRESTORE_BASE}/artifacts/${APP_ID}/users/${uid}/pending_trades?key=${FIREBASE_API_KEY}`
+    );
+    if (pendingListResp.ok) {
+      const pJson = await pendingListResp.json();
+      for (const pDoc of pJson.documents || []) {
+        const pData = fromFirestoreDoc(pDoc);
+        if (pData.settled === false) {
+          pendingDocPaths.push(pDoc.name);
+          mergedTrades.push(pData);
+        }
+      }
     }
 
-    // ==========================================
-    // 2. POST：接收成交明細並寫入對應 uid 的用戶帳本
-    // ==========================================
-    const {
-      syncToken,
-      source = 'EMAIL_GAS', // EMAIL_GAS | BROKER_API
-      trades = [],
-    } = req.body || {};
-
-    if (!syncToken) {
-      return res.status(401).json({ error: '缺少 syncToken 驗證金鑰' });
-    }
-
-    const tokenSnap = await db
-      .doc(`artifacts/${APP_ID}/sync_tokens/${syncToken}`)
-      .get();
-
-    if (!tokenSnap.exists) {
-      return res.status(403).json({ error: '無效的結轉金鑰，請至系統設定重新產生' });
-    }
-
-    const { uid } = tokenSnap.data();
-    if (!uid) {
-      return res.status(403).json({ error: '金鑰未綁定有效帳號' });
-    }
-
-    if (!Array.isArray(trades) || trades.length === 0) {
+    if (mergedTrades.length === 0) {
       return res.status(200).json({ ok: true, inserted: 0, skipped: 0, message: '無新的成交明細' });
     }
 
-    // 讀取該用戶的券商清單與既有交易（用於防重複去重）
-    const settingsSnap = await db
-      .doc(`artifacts/${APP_ID}/users/${uid}/config/settings`)
-      .get();
-    const userBrokers = settingsSnap.exists ? settingsSnap.data().brokers || [] : [];
+    // 3. 讀取該用戶的券商清單
+    const settingsResp = await fetch(
+      `${FIRESTORE_BASE}/artifacts/${APP_ID}/users/${uid}/config/settings?key=${FIREBASE_API_KEY}`
+    );
+    let userBrokers = [];
+    if (settingsResp.ok) {
+      const sJson = await settingsResp.json();
+      const rawBrokers = sJson?.fields?.brokers?.arrayValue?.values || [];
+      userBrokers = rawBrokers.map((b) => fromFirestoreDoc(b.mapValue));
+    }
 
-    const txColRef = db.collection(`artifacts/${APP_ID}/users/${uid}/transactions`);
-    const existingSnap = await txColRef.orderBy('tradeTime', 'desc').limit(300).get();
+    // 4. 讀取近期交易以進行防重複去重
+    const txListResp = await fetch(
+      `${FIRESTORE_BASE}/artifacts/${APP_ID}/users/${uid}/transactions?pageSize=200&key=${FIREBASE_API_KEY}`
+    );
     const existingExtIds = new Set();
-    existingSnap.forEach((docSnap) => {
-      const extId = docSnap.data().externalOrderId;
-      if (extId) existingExtIds.add(extId);
-    });
+    if (txListResp.ok) {
+      const listJson = await txListResp.json();
+      (listJson.documents || []).forEach((d) => {
+        const parsed = fromFirestoreDoc(d);
+        if (parsed.externalOrderId) existingExtIds.add(parsed.externalOrderId);
+      });
+    }
 
     let inserted = 0;
     let skipped = 0;
-    const batch = db.batch();
 
-    for (const item of trades) {
+    for (const item of mergedTrades) {
       const fallbackHash = `${item.tradeTime}_${item.brokerName}_${item.symbol}_${item.tradeType}_${item.price}_${item.shares}`;
       const externalOrderId = item.orderNo ? `${item.brokerName}_${item.orderNo}` : fallbackHash;
 
@@ -124,43 +175,49 @@ export default async function handler(req, res) {
 
       const brokerId = item.brokerId || resolveBrokerId(item.brokerName, userBrokers);
       const cleanSymbol = String(item.symbol || '').trim();
-      const docRef = txColRef.doc();
 
-      batch.set(docRef, {
-        brokerId,
-        symbol: cleanSymbol,
-        name: String(item.name || cleanSymbol).trim(),
-        isEtf: typeof item.isEtf === 'boolean' ? item.isEtf : checkIsEtf(cleanSymbol),
-        tradeType: item.tradeType,
-        price: Number(item.price),
-        shares: Number(item.shares),
-        tradeTime: item.tradeTime,
-        source,
-        externalOrderId,
-        rawBrokerLabel: item.brokerName || '',
-        createdAt: new Date().toISOString(),
-      });
+      const writeResp = await fetch(
+        `${FIRESTORE_BASE}/artifacts/${APP_ID}/users/${uid}/transactions?key=${FIREBASE_API_KEY}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fields: toFirestoreFields({
+              brokerId,
+              symbol: cleanSymbol,
+              name: String(item.name || cleanSymbol).trim(),
+              isEtf: typeof item.isEtf === 'boolean' ? item.isEtf : /^00\d+/.test(cleanSymbol),
+              tradeType: item.tradeType,
+              price: Number(item.price),
+              shares: Number(item.shares),
+              tradeTime: item.tradeTime,
+              source: item.rawNotification ? 'MOBILE_PUSH' : source,
+              externalOrderId,
+              rawBrokerLabel: item.brokerName || '',
+              createdAt: new Date().toISOString(),
+            }),
+          }),
+        }
+      );
 
-      existingExtIds.add(externalOrderId);
-      inserted += 1;
+      if (writeResp.ok) {
+        existingExtIds.add(externalOrderId);
+        inserted += 1;
+      }
     }
 
-    if (inserted > 0) {
-      await batch.commit();
-    }
-
-    // 若來源為券商官方 API，登記今日已完成 API 同步的券商名稱（讓稍後的 Email 腳本自動略過）
-    if (source === 'BROKER_API' && trades.length > 0) {
-      const todayStr = trades[0].tradeTime.slice(0, 10);
-      const syncedNames = [...new Set(trades.map((t) => t.brokerName).filter(Boolean))];
-      const logRef = db.doc(`artifacts/${APP_ID}/users/${uid}/sync_logs/${todayStr}`);
-      const logSnap = await logRef.get();
-      const prevList = logSnap.exists ? logSnap.data().apiSyncedBrokers || [] : [];
-      const mergedList = [...new Set([...prevList, ...syncedNames])];
-
-      await logRef.set(
-        { apiSyncedBrokers: mergedList, updatedAt: new Date().toISOString() },
-        { merge: true }
+    // 5. 將已結轉的 pending_trades 標記為 settled: true
+    const nowIso = new Date().toISOString();
+    for (const docFullName of pendingDocPaths) {
+      await fetch(
+        `https://firestore.googleapis.com/v1/${docFullName}?updateMask.fieldPaths=settled&updateMask.fieldPaths=settledAt&key=${FIREBASE_API_KEY}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fields: toFirestoreFields({ settled: true, settledAt: nowIso }),
+          }),
+        }
       );
     }
 

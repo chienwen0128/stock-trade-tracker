@@ -39,4 +39,4 @@ if (isFirebaseConfigured) {
 }
 
 export const APP_ID = 'stock-trade-tracker-5users';
-export { app, auth, db };
+export { firebaseConfig, app, auth, db };

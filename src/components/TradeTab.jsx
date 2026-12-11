@@ -478,17 +478,35 @@ export default function TradeTab({
     }
     setSyncingTrades(true);
     try {
-      const resp = await fetch(syncConfig.gasWebAppUrl, {
+      // 1. 先結轉盤中手機推播暫存的明細（pending_trades）
+      const settleResp = await fetch('/api/auto-sync-trades', {
         method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'SYNC_TODAY' }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          syncToken: syncConfig.syncToken,
+          source: 'MOBILE_PUSH_SETTLE',
+          trades: [],
+        }),
       });
-      const result = await resp.json();
-      const msg = result.message || '今日交易明細結轉完成！';
-      if (showToast) showToast(msg);
-      else alert(msg);
+      const settleResult = await settleResp.json();
+
+      // 2. 若有設定 GAS（盤中無密碼成交回報信），一併觸發補齊漏網單
+      let gasMsg = '';
+      if (syncConfig?.gasWebAppUrl) {
+        const gasResp = await fetch(syncConfig.gasWebAppUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ action: 'SYNC_TODAY' }),
+        });
+        const gasResult = await gasResp.json();
+        gasMsg = `；信件補齊：${gasResult.inserted || 0} 筆`;
+      }
+
+      const finalMsg = `${settleResult.message || '結轉完成'}${gasMsg}`;
+      if (showToast) showToast(finalMsg);
+      else alert(finalMsg);
     } catch (err) {
-      const msg = '結轉連線失敗：' + err.message;
+      const msg = '結轉失敗：' + err.message;
       if (showToast) showToast(msg, 'error');
       else alert(msg);
     } finally {
@@ -738,7 +756,7 @@ export default function TradeTab({
               </span>
             )}
           </div>
-          
+
           <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
